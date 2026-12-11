@@ -52,6 +52,13 @@
       font-weight: bold; transition: background 0.15s;
     }
     .header-btn:hover { background: rgba(255,255,255,0.3); }
+    .header-btn { position: relative; }
+    .fix-note-badge {
+      display: none; position: absolute; top: -6px; right: -6px;
+      background: var(--red); color: #fff; font-size: 10px; font-weight: bold;
+      border-radius: 8px; min-width: 16px; height: 16px; line-height: 16px;
+      text-align: center; padding: 0 3px;
+    }
 
     /* ─── Layout ─── */
     #layout {
@@ -219,6 +226,11 @@
     .rec-info { flex: 1; }
     .rec-info .rec-label { font-size: 12px; font-weight: bold; color: var(--red); }
     .rec-info #recTimer { font-size: 20px; font-weight: bold; color: var(--text); font-variant-numeric: tabular-nums; }
+    .rec-level-track { height: 6px; background: #e3e8ee; border-radius: 3px; margin-top: 6px; overflow: hidden; }
+    #recLevelBar { height: 100%; width: 0%; background: #2e9e5b; border-radius: 3px; transition: width 0.15s linear; }
+    #recMicName { font-size: 11px; color: #888; margin-top: 4px; }
+    #recSilenceWarn { display: none; margin-top: 8px; padding: 8px 10px; background: #fff3e0; border: 1px solid #ffb74d; border-radius: 6px; font-size: 12px; color: #b26500; line-height: 1.5; }
+    #recSilenceWarn.active { display: block; }
 
     .rec-paused-status {
       display: none; background: #fffbf0; border: 2px solid var(--orange);
@@ -370,6 +382,31 @@
     /* Settings modal */
     #settingsModal { max-width: 560px; }
 
+    /* Fix note modal（変換の修正メモ） */
+    #fixNoteModal { max-width: 600px; }
+    #fixNoteList { max-height: 240px; overflow-y: auto; margin-bottom: 4px; }
+    .fix-note-empty { padding: 16px; text-align: center; color: var(--muted); font-size: 12px; }
+    .fix-note-item {
+      display: flex; align-items: flex-start; gap: 8px;
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 7px 9px; margin-bottom: 6px; background: #fafcfe;
+    }
+    .fix-note-date { flex-shrink: 0; font-size: 10px; color: var(--muted); padding-top: 2px; white-space: nowrap; }
+    .fix-note-text { flex: 1; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+    .fix-note-del {
+      flex-shrink: 0; background: none; border: none; color: var(--muted);
+      cursor: pointer; font-size: 12px; padding: 0 2px;
+    }
+    .fix-note-del:hover { color: var(--red); }
+    .ai-issue { position: relative; }
+    .ai-issue .issue-add-fix {
+      float: right; background: var(--primary-light); color: var(--primary);
+      border: none; border-radius: 5px; font-size: 10px; font-weight: bold;
+      padding: 2px 7px; cursor: pointer; margin-left: 6px;
+    }
+    .ai-issue .issue-add-fix:hover { background: var(--primary); color: #fff; }
+    .ai-issue .issue-add-fix.added { background: var(--green); color: #fff; }
+
     /* Toast */
     #toast {
       position: fixed; bottom: 20px; right: 20px; z-index: 999;
@@ -386,6 +423,7 @@
     .csv-sync-bar {
       padding: 8px 12px; border-top: 1px solid var(--border);
       background: #f8fafc; display: flex; align-items: center; gap: 6px;
+      flex-shrink: 0;
     }
     #csvPickBtn {
       flex-shrink: 0; padding: 6px 10px; background: var(--surface);
@@ -415,6 +453,7 @@
       border-radius: 8px; text-align: center; cursor: pointer;
       transition: 0.2s; margin: 6px 10px; background: var(--bg);
       font-size: 11px; color: var(--muted); line-height: 1.4;
+      flex-shrink: 0;
     }
     .csv-drop-zone:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-light); }
     .csv-drop-zone.dragover { border-color: var(--green); background: #e8f8f0; color: var(--green); transform: scale(1.02); }
@@ -452,6 +491,36 @@
     /* Utility */
     .text-muted { color: var(--muted); }
     .mt-8 { margin-top: 8px; }
+
+    /* ─── AIチェックパネル（誤変換・ミス指摘）─── */
+    #aiCheckPanel {
+      display: none; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 14px; margin-bottom: 14px; background: #fffdf7;
+    }
+    .ai-check-header {
+      display: flex; justify-content: space-between; align-items: center;
+      font-weight: bold; font-size: 13px; color: var(--text);
+    }
+    #rerunCheckBtn { flex-shrink: 0; }
+    #aiCheckStatus { font-size: 11px; color: var(--muted); margin: 4px 0 2px; }
+    #aiCheckStatus.checking { color: var(--primary); }
+    #aiCheckStatus.error { color: var(--red); }
+    .ai-check-ok { color: var(--green-dark); font-size: 12px; padding: 6px 0 2px; font-weight: bold; }
+    .ai-issue {
+      border-left: 3px solid #93a3b3; padding: 7px 10px; margin: 7px 0;
+      border-radius: 5px; font-size: 12px; line-height: 1.5; background: #f4f7fa;
+      cursor: pointer; transition: 0.15s;
+    }
+    .ai-issue:hover { filter: brightness(0.97); }
+    .ai-issue.high   { border-left-color: var(--red);   background: #fdecea; }
+    .ai-issue.medium { border-left-color: var(--orange); background: #fff7e8; }
+    .ai-issue .issue-tag {
+      display: inline-block; font-size: 10px; font-weight: bold; padding: 1px 7px;
+      border-radius: 8px; background: rgba(0,0,0,0.07); margin-right: 6px;
+    }
+    .ai-issue .issue-loc { font-weight: bold; margin-right: 4px; }
+    .ai-issue .issue-fix { display: block; color: var(--green-dark); margin-top: 3px; }
+    .ai-issue .issue-quote { background: rgba(0,0,0,0.05); border-radius: 3px; padding: 0 4px; }
   </style>
 </head>
 <body>
@@ -460,79 +529,45 @@
 <header id="appHeader">
   <h1>🩺 Vets SOAP Scribe</h1>
   <div class="header-actions">
-    <button class="header-btn" id="exportCsvBtn">💾 CSV出力</button>
+    <button class="header-btn" id="fixNoteBtn">✏️ 修正メモ<span id="fixNoteBadge" class="fix-note-badge">0</span></button>
     <button class="header-btn" id="settingsBtn">⚙️ 設定</button>
   </div>
 </header>
 
-<!-- ─── Layout ─── -->
+<!-- ─── Layout（シンプル1カラム）─── -->
 <div id="layout">
+  <main id="mainContent" style="max-width:860px;margin:0 auto;width:100%;">
 
-  <!-- Sidebar -->
-  <aside id="sidebar">
-    <div class="sidebar-top">
-      <button id="newPatientBtn">＋ 新規患者登録</button>
-      <input type="text" id="searchInput" placeholder="🔍 患者名 / カルテ番号 / 日付">
-      <div class="date-filter-row">
-        <input type="date" id="dateFilter">
-        <button id="dateFilterToday" class="date-filter-btn">今日</button>
-        <button id="dateFilterClear" class="date-filter-btn">クリア</button>
-      </div>
-      <div id="dateFilterInfo"></div>
-    </div>
-    <div id="patientList">
-      <div class="no-patients">患者を登録してください</div>
-    </div>
-
-    <!-- CSV ドラッグ＆ドロップ -->
-    <div class="csv-drop-zone" id="csvDropZone">
-      <span class="drop-icon">📂</span>
-      ハロペCSVをドロップ or クリック
-    </div>
-    <input type="file" id="csvFileInputHidden" accept=".csv" style="display:none">
-
-    <!-- CSV同期バー -->
-    <div class="csv-sync-bar">
-      <button id="csvPickBtn">📂 CSV連携</button>
-      <div id="csvSyncStatus">未設定</div>
-      <button id="csvRefreshBtn" title="今すぐ同期">🔄</button>
-    </div>
-  </aside>
-
-  <!-- Main content -->
-  <main id="mainContent">
-
-    <!-- Welcome view -->
-    <div id="viewWelcome" class="view active">
-      <div class="welcome-icon">🩺</div>
-      <h2>Vets SOAP Scribe</h2>
-      <p>左のサイドバーから患者を選択するか、<br>新規患者を登録して診察を開始してください。</p>
-      <p class="text-muted mt-8" style="font-size:11px;">⚠️ マイク使用のため、HTTPサーバー経由で開いてください。<br><code>python3 -m http.server 8080</code> → http://localhost:8080</p>
-    </div>
-
-    <!-- Patient view -->
-    <div id="viewPatient" class="view">
-
-      <!-- Patient header -->
-      <div class="patient-header">
-        <div class="patient-header-info">
-          <h2 id="ptHeaderName"></h2>
-          <div class="pt-details" id="ptHeaderDetails"></div>
-        </div>
-        <div class="patient-header-actions">
-          <button class="btn-sm btn-secondary" id="editPatientBtn">✏️ 編集</button>
-        </div>
-      </div>
+    <div id="viewPatient" class="view active">
 
       <!-- Recording panel -->
       <div id="recordingPanel">
-        <div class="rec-panel-title">🎙 新規診察録音</div>
+        <div class="rec-panel-title">🎙 診察録音</div>
+
+        <div class="form-group" style="margin-bottom:12px">
+          <label>患者情報（任意）</label>
+          <input type="text" id="patientInfoInput" placeholder="ハロペ等から患者名をコピペ　例: 4650-01 山田 花子　バニラ（ウサギ）">
+          <div class="form-hint">カルテの名前・ID表記に使われます。アプリには保存されません。</div>
+        </div>
+
         <div class="mode-select-row">
           <label>モード：</label>
           <select id="modeSelect">
             <option value="soap">🩺 診察モード（SOAP全体）</option>
             <option value="interview">🗣 受付（Sのみ）</option>
           </select>
+        </div>
+
+        <div class="mode-select-row">
+          <label>マイク：</label>
+          <select id="micSelect">
+            <option value="">既定のマイク（OSの設定に従う）</option>
+          </select>
+        </div>
+        <div class="form-hint" style="margin-bottom:12px">
+          音が入らない場合はここでマイクを切り替えるか、
+          <a href="x-apple.systempreferences:com.apple.preference.sound" id="openSoundSettingsLink">Macのサウンド設定を開く</a>
+          で入力デバイスを確認してください。
         </div>
 
         <button id="recStartBtn">🎙 録音開始</button>
@@ -542,8 +577,11 @@
           <div class="rec-info">
             <div class="rec-label">録音中</div>
             <div id="recTimer">00:00</div>
+            <div class="rec-level-track"><div id="recLevelBar"></div></div>
+            <div id="recMicName"></div>
           </div>
         </div>
+        <div id="recSilenceWarn">⚠️ マイクから音声が検出されていません。Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれているか確認してください。</div>
 
         <div class="rec-paused-status" id="recPausedStatus">
           ⏸ 一時停止中 — 録音再開ボタンで続きを録音できます
@@ -558,9 +596,20 @@
         <div class="processing-status" id="processingStatus"></div>
       </div>
 
-      <!-- SOAP result (new visit) -->
+      <!-- SOAP result (current) -->
       <div id="soapResult">
         <div id="missingWarning"></div>
+
+        <!-- AIチェック（誤変換・ミス指摘） -->
+        <div id="aiCheckPanel">
+          <div class="ai-check-header">
+            <span>🔍 誤変換・ミスチェック</span>
+            <button id="rerunCheckBtn" class="btn-sm btn-secondary">🔄 再チェック</button>
+          </div>
+          <div id="aiCheckStatus"></div>
+          <div id="aiCheckList"></div>
+        </div>
+
         <label class="result-label">カルテ (SOAP)</label>
         <textarea id="resSoap"></textarea>
         <div class="section-copy-btns">
@@ -575,16 +624,20 @@
         <textarea id="resFull" readonly></textarea>
         <div class="result-actions">
           <button class="btn-sm btn-modal primary" id="copyStockBtn">📋 まとめてコピー</button>
-          <button class="btn-sm btn-green" id="saveVisitBtn">💾 カルテに保存</button>
           <button class="btn-sm btn-secondary" id="familySummaryNewBtn">📄 ご家族向け要約</button>
+          <button class="btn-sm btn-secondary" id="closeResultBtn" title="このパネルを閉じて「本日のカルテ」に収納します（カードからいつでも開けます）">📥 完了して収納</button>
         </div>
       </div>
 
-      <!-- Visit history -->
+      <!-- Session history (in-memory only) -->
       <div id="visitHistory">
-        <div class="history-title">診察履歴</div>
-        <div id="visitList"></div>
+        <div class="history-title">本日のカルテ <span class="text-muted" style="font-weight:normal;font-size:11px">— ウィンドウを閉じると消えます。Stockへの貼り付けを忘れずに</span></div>
+        <div id="sessionList"><div class="no-visits">まだありません</div></div>
       </div>
+
+      <p class="text-muted" style="font-size:11px;margin-top:18px;text-align:center">
+        🔒 このアプリは患者データ・音声を保存しません。カルテの保管は Stock 側で行ってください。
+      </p>
 
     </div><!-- /viewPatient -->
 
@@ -593,74 +646,6 @@
 
 <!-- ─── Modals ─── -->
 <div id="modalOverlay">
-
-  <!-- New / Edit patient -->
-  <div class="modal" id="patientFormModal" style="display:none">
-    <div class="modal-header">
-      <h3 id="patientFormTitle">新規患者登録</h3>
-      <button class="modal-close" data-close="patientForm">✕</button>
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>カルテ番号（空欄で自動発行）</label>
-        <input type="text" id="fChartNo" placeholder="P-001">
-      </div>
-      <div class="form-group">
-        <label>種別</label>
-        <select id="fSpecies">
-          <option value="犬">犬</option>
-          <option value="猫">猫</option>
-          <option value="うさぎ">うさぎ</option>
-          <option value="鳥">鳥</option>
-          <option value="その他">その他</option>
-        </select>
-      </div>
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>飼い主名 *</label>
-        <input type="text" id="fOwnerName" placeholder="田中">
-      </div>
-      <div class="form-group">
-        <label>動物名 *</label>
-        <input type="text" id="fAnimalName" placeholder="ポチ">
-      </div>
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>品種</label>
-        <input type="text" id="fBreed" placeholder="チワワ">
-      </div>
-      <div class="form-group">
-        <label>性別</label>
-        <select id="fSex">
-          <option value="">不明</option>
-          <option value="オス">オス</option>
-          <option value="メス">メス</option>
-          <option value="去勢済み">去勢済み</option>
-          <option value="避妊済み">避妊済み</option>
-        </select>
-      </div>
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>生年月日</label>
-        <input type="date" id="fBirthDate">
-      </div>
-      <div class="form-group">
-        <label>体重 (kg)</label>
-        <input type="number" id="fWeight" step="0.1" min="0" placeholder="3.5">
-      </div>
-    </div>
-    <div class="form-group">
-      <label>備考</label>
-      <textarea id="fNotes" placeholder="既往歴、アレルギー等"></textarea>
-    </div>
-    <div class="modal-footer">
-      <button class="btn-modal cancel" data-close="patientForm">キャンセル</button>
-      <button class="btn-modal primary" id="savePatientBtn">登録する</button>
-    </div>
-  </div>
 
   <!-- Settings -->
   <div class="modal" id="settingsModal" style="display:none">
@@ -685,10 +670,6 @@
       <input type="password" id="sAnthropicKey" placeholder="sk-ant-...">
     </div>
     <div class="form-group">
-      <label>Google Sheets Script URL（任意）</label>
-      <input type="text" id="sGasUrl" placeholder="https://script.google.com/...">
-    </div>
-    <div class="form-group">
       <label>院内マスタデータ（診療項目・会計項目）</label>
       <div class="csv-drop-zone csv-drop-sm" id="refDataDropZone">
         <span class="drop-icon">📋</span>
@@ -709,42 +690,25 @@
     </div>
   </div>
 
-  <!-- CSV mapping modal -->
-  <div class="modal" id="csvMappingModal" style="display:none">
+  <!-- Fix note（変換の修正メモ — Claude Codeへの修正指示） -->
+  <div class="modal" id="fixNoteModal" style="display:none">
     <div class="modal-header">
-      <h3>📂 CSV列マッピング確認</h3>
-      <button class="modal-close" data-close="csvMapping">✕</button>
+      <h3>✏️ 変換の修正メモ</h3>
+      <button class="modal-close" data-close="fixNote">✕</button>
     </div>
-    <div class="csv-file-info" id="csvFileInfo">ファイル情報</div>
-
-    <div class="map-grid">
-      <div class="form-group"><label>カルテ番号</label><select id="map-chartNo"></select></div>
-      <div class="form-group"><label>飼い主名 *</label><select id="map-ownerName"></select></div>
-      <div class="form-group"><label>動物名 *</label><select id="map-animalName"></select></div>
-      <div class="form-group"><label>種別（犬/猫等）</label><select id="map-species"></select></div>
-      <div class="form-group"><label>品種</label><select id="map-breed"></select></div>
-      <div class="form-group"><label>性別</label><select id="map-sex"></select></div>
-      <div class="form-group"><label>生年月日</label><select id="map-birthDate"></select></div>
-      <div class="form-group"><label>体重(kg)</label><select id="map-weight"></select></div>
+    <div class="form-hint" style="margin-bottom:10px;">
+      誤変換や直したい挙動をメモしておき、まとめて Claude Code に貼り付けて修正を依頼できます。カルテの「誤変換・ミスチェック」の指摘も「＋メモ」ボタンから追加できます。
     </div>
-
-    <label class="result-label">プレビュー（先頭5行）</label>
-    <div id="csvPreviewWrap"><table id="csvPreviewTable"></table></div>
-
-    <div class="form-group" style="margin-top:12px">
-      <label>自動同期間隔</label>
-      <select id="csvIntervalSelect">
-        <option value="0">手動のみ（自動更新しない）</option>
-        <option value="120" selected>2分ごとに自動チェック</option>
-        <option value="300">5分ごとに自動チェック</option>
-        <option value="600">10分ごとに自動チェック</option>
-      </select>
-      <div class="form-hint">CSVファイルが更新されると自動で患者リストに反映されます（Chromeのみ）</div>
+    <div id="fixNoteList"></div>
+    <div class="form-group" style="margin-top:8px;">
+      <textarea id="fixNoteInput" placeholder="例）「僧帽便」ではなく正しくは「僧帽弁」と表記してほしい　等、自由に記入してください" style="height:70px;"></textarea>
     </div>
-
-    <div class="modal-footer">
-      <button class="btn-modal cancel" data-close="csvMapping">キャンセル</button>
-      <button class="btn-modal primary" id="csvDoImportBtn">この設定で読み込む</button>
+    <div class="modal-footer" style="justify-content:space-between;">
+      <button class="btn-modal cancel" id="fixNoteAddBtn">＋ メモに追加</button>
+      <div style="display:flex; gap:8px;">
+        <button class="btn-modal cancel" id="fixNoteClearBtn">🗑 全て削除</button>
+        <button class="btn-modal primary" id="fixNoteCopyBtn">📋 Claude Code用にコピー</button>
+      </div>
     </div>
   </div>
 

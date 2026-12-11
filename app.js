@@ -1,90 +1,14 @@
 'use strict';
 
 // ============================================================
-//  Vets SOAP Scribe — Web App
-//  DB: IndexedDB  /  Settings: localStorage  /  AI: OpenAI
+//  Vets SOAP Scribe — カルテ文章作成ツール（v3: データ非保存）
+//
+//  設計方針:
+//  - 患者データ・診察記録・音声はアプリに一切保存しない。
+//    カルテの保管は Stock（電子カルテ）側で行う。
+//  - 生成したカルテはウィンドウを閉じるまでメモリ内にのみ保持。
+//  - 保存するのは設定（APIキー・用語辞書等、localStorage）のみ。
 // ============================================================
-
-// ─── DB ─────────────────────────────────────────────────────
-var DB = (function () {
-  var _db = null;
-  var DB_NAME = 'VetSOAPDB';
-  var DB_VER  = 2;
-
-  function open() {
-    return new Promise(function (res, rej) {
-      var req = indexedDB.open(DB_NAME, DB_VER);
-      req.onupgradeneeded = function (e) {
-        var d = e.target.result;
-        if (!d.objectStoreNames.contains('patients')) {
-          var ps = d.createObjectStore('patients', { keyPath: 'id' });
-          ps.createIndex('ownerName',  'ownerName',  { unique: false });
-          ps.createIndex('animalName', 'animalName', { unique: false });
-          ps.createIndex('chartNo',    'chartNo',    { unique: false });
-        }
-        if (!d.objectStoreNames.contains('visits')) {
-          var vs = d.createObjectStore('visits', { keyPath: 'id' });
-          vs.createIndex('patientId', 'patientId', { unique: false });
-          vs.createIndex('date',      'date',      { unique: false });
-        }
-        if (!d.objectStoreNames.contains('settings')) {
-          d.createObjectStore('settings', { keyPath: 'key' });
-        }
-      };
-      req.onsuccess = function (e) { _db = e.target.result; res(_db); };
-      req.onerror   = function (e) { rej(e.target.error); };
-    });
-  }
-
-  function _tx(store, mode) {
-    return _db.transaction(store, mode).objectStore(store);
-  }
-  function _wrap(req) {
-    return new Promise(function (res, rej) {
-      req.onsuccess = function () { res(req.result); };
-      req.onerror   = function () { rej(req.error); };
-    });
-  }
-
-  var patients = {
-    getAll: function () { return _wrap(_tx('patients').getAll()); },
-    get:    function (id)   { return _wrap(_tx('patients').get(id)); },
-    add:    function (data) { return _wrap(_tx('patients', 'readwrite').add(data)); },
-    put:    function (data) { return _wrap(_tx('patients', 'readwrite').put(data)); },
-    del:    function (id)   { return _wrap(_tx('patients', 'readwrite').delete(id)); }
-  };
-
-  var visits = {
-    getAll:      function ()   { return _wrap(_tx('visits').getAll()); },
-    get:         function (id) { return _wrap(_tx('visits').get(id)); },
-    add:         function (d)  { return _wrap(_tx('visits', 'readwrite').add(d)); },
-    put:         function (d)  { return _wrap(_tx('visits', 'readwrite').put(d)); },
-    del:         function (id) { return _wrap(_tx('visits', 'readwrite').delete(id)); },
-    byPatient:   function (pid) {
-      return _wrap(_tx('visits').index('patientId').getAll(pid));
-    }
-  };
-
-  var settings = {
-    get: function (key) {
-      return _wrap(_tx('settings').get(key)).then(function (r) { return r ? r.value : null; });
-    },
-    put: function (key, value) {
-      return _wrap(_tx('settings', 'readwrite').put({ key: key, value: value }));
-    }
-  };
-
-  function nextChartNo(allPatients) {
-    var nums = allPatients
-      .map(function (p) { return parseInt((p.chartNo || '').replace(/\D/g, ''), 10); })
-      .filter(function (n) { return !isNaN(n); });
-    var max = nums.length ? Math.max.apply(null, nums) : 0;
-    return 'P-' + String(max + 1).padStart(3, '0');
-  }
-
-  return { open: open, patients: patients, visits: visits, settings: settings, nextChartNo: nextChartNo };
-})();
-
 
 // ─── Settings (localStorage) ─────────────────────────────────
 var Settings = {
@@ -93,7 +17,6 @@ var Settings = {
   set: function (k, v) { localStorage.setItem(this._k(k), v); },
   load: function () {
     document.getElementById('sApiKey').value     = this.get('api_key');
-    document.getElementById('sGasUrl').value     = this.get('gas_url');
     document.getElementById('sRefData').value    = this.get('ref_data');
     document.getElementById('sCustomDict').value = this.get('custom_dict');
     var provider = this.get('llm_provider') || 'openai';
@@ -103,7 +26,6 @@ var Settings = {
   },
   save: function () {
     this.set('api_key',       document.getElementById('sApiKey').value.trim());
-    this.set('gas_url',       document.getElementById('sGasUrl').value.trim());
     this.set('ref_data',      document.getElementById('sRefData').value.trim());
     this.set('custom_dict',   document.getElementById('sCustomDict').value.trim());
     this.set('llm_provider',  document.getElementById('sLlmProvider').value);
@@ -112,48 +34,40 @@ var Settings = {
 };
 
 
+// ─── Fetch with timeout ─────────────────────────────────────
+// 並列リクエスト（チャンク分割Whisper等）に対応するため、リクエストごとに
+// AbortControllerを持ち、キャンセル時は実行中の全リクエストを中断する
+var _activeControllers = new Set();
+function fetchWithTimeout(url, options, timeoutMs) {
+  timeoutMs = timeoutMs || 120000; // default 2 minutes
+  var controller = new AbortController();
+  _activeControllers.add(controller);
+  options = Object.assign({}, options, { signal: controller.signal });
+  var timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+  return fetch(url, options).finally(function () {
+    clearTimeout(timer);
+    _activeControllers.delete(controller);
+  });
+}
+function cancelCurrentRequest() {
+  _activeControllers.forEach(function (c) { c.abort(); });
+  _activeControllers.clear();
+}
+
+
 // ─── State ───────────────────────────────────────────────────
 var State = {
-  currentPatientId: null,
-  currentPatient: null,
   audioSegments: [],   // Blob[]
   mediaStream: null,
   mediaRecorder: null,
   timerInterval: null,
   timerSeconds: 0,
-  pendingVisitData: null,  // { soap, fullText } waiting to be saved
   recState: 'idle',        // 'idle' | 'recording' | 'paused'
-  // 患者ごとの録音状態を保持
-  _recSessions: {},  // { patientId: { audioSegments, mediaStream, timerSeconds, recState } }
-
-  saveRecSession: function () {
-    if (!this.currentPatientId) return;
-    if (this.recState === 'idle' && !this.audioSegments.length) return;
-    this._recSessions[this.currentPatientId] = {
-      audioSegments: this.audioSegments,
-      mediaStream: this.mediaStream,
-      timerSeconds: this.timerSeconds,
-      recState: this.recState,
-      pendingVisitData: this.pendingVisitData
-    };
-  },
-
-  restoreRecSession: function (patientId) {
-    var s = this._recSessions[patientId];
-    if (s) {
-      this.audioSegments = s.audioSegments;
-      this.mediaStream = s.mediaStream;
-      this.timerSeconds = s.timerSeconds;
-      this.recState = s.recState;
-      this.pendingVisitData = s.pendingVisitData;
-      return true;
-    }
-    return false;
-  },
-
-  clearRecSession: function (patientId) {
-    delete this._recSessions[patientId || this.currentPatientId];
-  },
+  currentKarteId: null,    // 結果パネルに表示中のカルテ（Session内のid）
+  maxAudioLevel: 0,        // 録音セッション全体でのピーク音量（0〜1）
+  levelMeterActive: false, // レベルメーターが正常に動作したか
+  segmentPeaks: [],        // セグメントごとのピーク音量（audioSegmentsと対応）
+  currentChunkPeak: 0,     // 録音中セグメントのピーク音量
 
   resetRec: function () {
     this.audioSegments = [];
@@ -162,7 +76,10 @@ var State = {
     this.timerInterval = null;
     this.timerSeconds = 0;
     this.recState = 'idle';
-    this.pendingVisitData = null;
+    this.maxAudioLevel = 0;
+    this.levelMeterActive = false;
+    this.segmentPeaks = [];
+    this.currentChunkPeak = 0;
   }
 };
 
@@ -187,6 +104,7 @@ var SOAP = {
   },
 
   clean: function (text) {
+    text = coerceToText(text); // 文字列以外が渡されても落ちないように
     return text
       .replace(/^[・▪]\s*$/gm, '')
       .replace(/\n{3,}/g, '\n\n')
@@ -212,7 +130,7 @@ var SOAP = {
         + '- そのう（素嚢）、総排泄腔、蝋膜、風切羽は鳥の解剖用語\n\n'
         + '# 鳥類カルテの記載ルール\n'
         + '- 体重はグラム(g)で記載（例: BW: 79g）。kgに変換しないこと。\n'
-        + '- [S]は飼い主の主訴・報告のみ。[O]に獣医師の診察所見・体重・ボディコンディション。\n'
+        + '- [S]はご家族の主訴・報告のみ。[O]に獣医師の診察所見・体重・ボディコンディション。\n'
         + '- 発情関連: 産卵歴、多尿、巣作り行動、吐き戻し行動の有無を記載。\n';
     }
 
@@ -229,6 +147,21 @@ var SOAP = {
       extra += '\n# 歯科特化指示\n[O]に口腔内所見（歯石スコア・歯肉状態・動揺歯・欠歯・口臭）、歯式を記載。[P]にスケーリング/抜歯/投薬計画を記載。';
     }
     return extra;
+  },
+
+  // 患者情報の貼り付けテキストから動物種をざっくり検出（体重妥当性チェック用）
+  detectSpeciesFromText: function (text) {
+    if (!text) return '';
+    if (/うさぎ|ウサギ|兎|ネザーランド|ホーランドロップ|ミニレッキス/.test(text)) return 'うさぎ';
+    if (/ハムスター/.test(text)) return 'ハムスター';
+    if (/フェレット/.test(text)) return 'フェレット';
+    if (/モルモット/.test(text)) return 'モルモット';
+    if (/チンチラ/.test(text)) return 'チンチラ';
+    if (/デグー/.test(text)) return 'デグー';
+    if (/鳥|インコ|オウム|文鳥|セキセイ/.test(text)) return '鳥';
+    if (/猫|ネコ/.test(text)) return '猫';
+    if (/犬|イヌ/.test(text)) return '犬';
+    return '';
   },
 
   checkMissing: function (soapText, mode, patient) {
@@ -286,33 +219,19 @@ var SOAP = {
     return warn;
   },
 
-  formatForCopy: function (soapText, title, dateStr) {
-    var plain = (dateStr || '') + ' ' + (title || '') + '\n' +
-      soapText
-        .replace(/\[S\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[S]\n')
-        .replace(/\[O\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[O]\n')
-        .replace(/\[A\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[A]\n')
-        .replace(/\[P\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[P]\n')
-        .replace(/\[処置・処方・費用\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[処置]\n')
-        .replace(/\[MEMO\]/g, '\n━━━━━━━━━━━━━━━━━━━━\n[MEMO]\n') +
-      '\n━━━━━━━━━━━━━━━━━━━━\nGenerated by VSS';
-    return plain;
+  // Stock書式の日付行（例: [20260704]（土））
+  stockDateLine: function (d) {
+    var days = ['日','月','火','水','木','金','土'];
+    return '[' + d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + ']（' + days[d.getDay()] + '）';
   },
 
-  // Stock用プレーンテキストコピー（Stock貼り付け専用書式）
-  formatForStock: function (soapText, dateStr) {
-    var sections = this.parseSections(soapText);
+  // 1セクション分をStockカルテ書式に整形（見出しなし）
+  formatSectionForStock: function (key, content) {
     var lines = [];
+    if (!content) return '';
 
-    // 日付ヘッダ
-    if (dateStr) {
-      lines.push('[' + dateStr.replace(/（.*）/, '') + ']' + (dateStr.match(/（.*）/) || [''])[0]);
-    }
-
-    // [S]
-    lines.push('', '[S]');
-    if (sections.S) {
-      sections.S.split('\n').forEach(function (line) {
+    if (key === 'S') {
+      content.split('\n').forEach(function (line) {
         line = line.trim();
         if (!line) return;
         if (/^食欲：/.test(line)) { lines.push('', line); return; }
@@ -320,71 +239,356 @@ var SOAP = {
         line = line.replace(/^[・▪]\s*/, '');
         if (line) lines.push('■ ' + line);
       });
-    }
-
-    // [O]
-    lines.push('', '[O]');
-    if (sections.O) {
-      sections.O.split('\n').forEach(function (line) {
+    } else if (key === 'O') {
+      content.split('\n').forEach(function (line) {
         line = line.trim();
         if (!line) return;
         if (/^BW:/.test(line)) { lines.push(line); return; }
         line = line.replace(/^[・▪]\s*/, '');
         if (line) lines.push('■ ' + line);
       });
-    }
-
-    // [A]
-    lines.push('', '[A]');
-    if (sections.A) {
-      sections.A.split('\n').forEach(function (line) {
+    } else if (key === 'A' || key === 'P') {
+      content.split('\n').forEach(function (line) {
         line = line.trim().replace(/^[・▪]\s*/, '');
         if (line) lines.push('■ ' + line);
       });
-    }
-
-    // [P]
-    lines.push('', '[P]');
-    if (sections.P) {
-      sections.P.split('\n').forEach(function (line) {
-        line = line.trim().replace(/^[・▪]\s*/, '');
-        if (line) lines.push('■ ' + line);
+    } else if (key === '処置') {
+      content.split('\n').forEach(function (line) {
+        line = line.trim();
+        if (!line) return;
+        var wasBulleted = /^[・▪■]/.test(line);
+        line = line.replace(/^[・▪■]\s*/, '');
+        // @金額を含む行と元々バレット付きの行のみ「・」を付ける。
+        // 混合調剤の成分列記・調剤指示などの続き行はバレットなし
+        // （ハロペブリッジのパーサーが明細行と誤認して誤請求するのを防ぐ）
+        if (wasBulleted || /[@＠]/.test(line)) lines.push('・' + line);
+        else lines.push(line);
       });
+    } else if (key === 'MEMO') {
+      return content.trim();
     }
 
-    // [処置・処方・費用]
-    lines.push('', '[処置・処方・費用]');
-    if (sections['処置']) {
-      sections['処置'].split('\n').forEach(function (line) {
-        line = line.trim().replace(/^[・▪■]\s*/, '');
-        if (line) lines.push('・' + line);
-      });
+    return lines.join('\n').replace(/^\n+/, '');
+  },
+
+  // 1セクション分をコピー用に整形（[見出し]付き。Sは日付行も付ける）
+  formatSectionCopy: function (soapText, key, dateObj) {
+    var sections = this.parseSections(soapText);
+    var content = key === '処置' ? sections['処置'] : sections[key];
+    var body = this.formatSectionForStock(key, content || '');
+    if (!body.trim()) return '';
+    var header = key === '処置' ? '[処置・処方・費用]' : '[' + key + ']';
+    var out = header + '\n' + body;
+    if (key === 'S' && dateObj) {
+      out = this.stockDateLine(dateObj) + '\n\n' + out;
+    }
+    return out;
+  },
+
+  // Stock用プレーンテキストコピー（Stock貼り付け専用書式）
+  formatForStock: function (soapText, dateStr) {
+    var sections = this.parseSections(soapText);
+    var self = this;
+    var lines = [];
+
+    // 日付ヘッダ
+    if (dateStr) {
+      lines.push('[' + dateStr.replace(/（.*）/, '') + ']' + (dateStr.match(/（.*）/) || [''])[0]);
     }
 
-    // [MEMO]
-    lines.push('', '[MEMO]');
-    if (sections.MEMO) {
-      lines.push(sections.MEMO.trim());
-    }
+    [
+      { key: 'S',    header: '[S]' },
+      { key: 'O',    header: '[O]' },
+      { key: 'A',    header: '[A]' },
+      { key: 'P',    header: '[P]' },
+      { key: '処置', header: '[処置・処方・費用]' },
+      { key: 'MEMO', header: '[MEMO]' }
+    ].forEach(function (sec) {
+      lines.push('', sec.header);
+      var content = sec.key === '処置' ? sections['処置'] : sections[sec.key];
+      var body = self.formatSectionForStock(sec.key, content || '');
+      if (body) lines.push(body);
+    });
 
     return lines.join('\n');
+  },
+
+  // ─── Stockリッチテキスト(HTML)生成 ────────────────────────
+  // Stockのエディタは独自実装で、h1/h2/table等の一般的なHTMLは貼り付けで
+  // 受け付けない。エディタ内部と同じ語彙のみを使う:
+  //   見出し: <span style="font-weight: bold; font-size: x-large;">
+  //   区切り線: <hr> / 箇条書き(■): <ul><li> / 行: <div> / 空行: <div><br></div>
+
+  _escapeHtml: function (s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  },
+
+  _stockHeadingBig: function (text) {
+    return '<div><span style="font-weight: bold; font-size: x-large;">' + this._escapeHtml(text) + '</span></div>';
+  },
+
+  _stockHeadingBold: function (text) {
+    return '<div><b>' + this._escapeHtml(text) + '</b></div>';
+  },
+
+  // プレーンテキストのStock書式をHTMLに変換
+  // （■行→<li>、空行→<div><br></div>、その他→<div>）
+  _stockHtmlFromPlain: function (plainBody) {
+    var self = this;
+    var html = [];
+    var bulletBuf = [];
+    function flush() {
+      if (bulletBuf.length) {
+        html.push('<div><ul>' + bulletBuf.map(function (t) { return '<li>' + t + '</li>'; }).join('') + '</ul></div>');
+        bulletBuf = [];
+      }
+    }
+    plainBody.split('\n').forEach(function (line) {
+      if (/^■ /.test(line)) { bulletBuf.push(self._escapeHtml(line.slice(2))); return; }
+      flush();
+      if (!line.trim()) { html.push('<div><br></div>'); return; }
+      html.push('<div>' + self._escapeHtml(line) + '</div>');
+    });
+    flush();
+    return html.join('');
+  },
+
+  _stockSectionHtml: function (key, body) {
+    var html = [];
+    if (key === '処置')      html.push(this._stockHeadingBold('[処置・処方・費用]'));
+    else if (key === 'MEMO') html.push(this._stockHeadingBold('[MEMO]'));
+    else                     html.push(this._stockHeadingBig('[' + key + ']'));
+    if (body) html.push(this._stockHtmlFromPlain(body));
+    html.push('<div><hr></div>');
+    return html.join('');
+  },
+
+  // 1セクション分のリッチテキストコピー用HTML（Sは日付見出し付き）
+  formatSectionCopyHtml: function (soapText, key, dateObj) {
+    var sections = this.parseSections(soapText);
+    var content = key === '処置' ? sections['処置'] : sections[key];
+    var body = this.formatSectionForStock(key, content || '');
+    if (!body.trim()) return '';
+    var html = [];
+    if (key === 'S' && dateObj) {
+      html.push(this._stockHeadingBig(this.stockDateLine(dateObj)));
+      html.push('<div><hr></div>');
+    }
+    html.push(this._stockSectionHtml(key, body));
+    return html.join('');
+  },
+
+  // カルテ全体のリッチテキストコピー用HTML
+  formatForStockHtml: function (soapText, dateObj) {
+    var sections = this.parseSections(soapText);
+    var self = this;
+    var html = [];
+    if (dateObj) {
+      html.push(this._stockHeadingBig(this.stockDateLine(dateObj)));
+      html.push('<div><hr></div>');
+    }
+    ['S', 'O', 'A', 'P', '処置', 'MEMO'].forEach(function (key) {
+      var content = key === '処置' ? sections['処置'] : sections[key];
+      var body = self.formatSectionForStock(key, content || '');
+      html.push(self._stockSectionHtml(key, body));
+    });
+    return html.join('');
+  }
+};
+
+// LLMがJSON内の soap_text / full_log を文字列ではなく配列やオブジェクトで
+// 返すことがあり、そのまま .replace() 等を呼ぶと
+// 「text.replace is not a function」で処理が止まる。
+// どんな値でも安全にテキストへ変換するヘルパー。
+function coerceToText(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) return v.map(coerceToText).filter(Boolean).join('\n');
+  if (typeof v === 'object') {
+    // { "S": "...", "O": "..." } 形式 → "[S]\n..." 形式に変換
+    return Object.keys(v).map(function (k) {
+      var body = coerceToText(v[k]);
+      var header = /^\[.*\]$/.test(k) ? k : '[' + k + ']';
+      return header + '\n' + body;
+    }).join('\n\n');
+  }
+  return String(v);
+}
+
+// リッチテキスト(HTML+プレーン)をクリップボードへ。
+// HTML非対応環境ではプレーンテキストにフォールバック
+function copyRichText(html, plain) {
+  if (navigator.clipboard && window.ClipboardItem) {
+    var item = new ClipboardItem({
+      'text/html':  new Blob([html],  { type: 'text/html' }),
+      'text/plain': new Blob([plain], { type: 'text/plain' })
+    });
+    return navigator.clipboard.write([item]).catch(function () {
+      return navigator.clipboard.writeText(plain);
+    });
+  }
+  return navigator.clipboard.writeText(plain);
+}
+
+
+// ─── Mic selection ───────────────────────────────────────────
+// 接続中のマイクを列挙してプルダウンで選択できるようにする。
+// 選択は localStorage（vss_mic_device_id）に保存し、次回以降も使う。
+// 注意: マイク権限を一度も許可していない状態では label が空で返るため、
+// その場合は録音開始（権限許可）後に再列挙して名前を埋める。
+var Mic = {
+  populate: async function () {
+    var sel = document.getElementById('micSelect');
+    if (!sel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    var devices;
+    try {
+      devices = await navigator.mediaDevices.enumerateDevices();
+    } catch (e) {
+      console.warn('[VSS] マイク一覧の取得に失敗:', e);
+      return;
+    }
+    var mics = devices.filter(function (d) {
+      return d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications';
+    });
+    var saved = Settings.get('mic_device_id') || '';
+    sel.innerHTML = '';
+    var defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = '既定のマイク（OSの設定に従う）';
+    sel.appendChild(defOpt);
+    mics.forEach(function (d, i) {
+      var opt = document.createElement('option');
+      opt.value = d.deviceId;
+      opt.textContent = d.label || ('マイク ' + (i + 1) + '（録音開始後に名前が表示されます）');
+      sel.appendChild(opt);
+    });
+    // 保存済みデバイスが現存すれば選択状態を復元（外された場合は既定に戻す）
+    if (saved && mics.some(function (d) { return d.deviceId === saved; })) {
+      sel.value = saved;
+    } else {
+      sel.value = '';
+    }
+  },
+
+  // 選択マイクでストリーム取得。見つからない場合は既定のマイクにフォールバック
+  getStream: async function () {
+    var id = Settings.get('mic_device_id');
+    if (id) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: id } } });
+      } catch (e) {
+        if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') {
+          console.warn('[VSS] 選択マイクが見つからないため既定のマイクを使用:', e.name);
+          UI.toast('選択したマイクが見つからないため、既定のマイクで録音します', 'error');
+          Settings.set('mic_device_id', '');
+          Mic.populate();
+        } else {
+          throw e;
+        }
+      }
+    }
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  },
+
+  bind: function () {
+    var sel = document.getElementById('micSelect');
+    if (sel) {
+      sel.addEventListener('change', function () {
+        Settings.set('mic_device_id', sel.value);
+        if (State.recState !== 'idle') {
+          UI.toast('マイクの変更は次回の録音開始から適用されます', 'error');
+        }
+      });
+    }
+    // マイクの抜き差しを検知して一覧を更新
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', function () { Mic.populate(); });
+    }
+    this.populate();
   }
 };
 
 
 // ─── Recording ───────────────────────────────────────────────
 var CHUNK_INTERVAL_MS = 5 * 60 * 1000; // 5分ごとにチャンク分割
+var SILENCE_PEAK_THRESHOLD = 0.02;     // これ未満のピークは無音とみなす（フルスケール比）
+var SILENCE_WARN_MS = 8000;            // 連続無音がこの時間を超えたら録音中に警告表示
 
 var Recording = {
   _chunkTimer: null,
+  _levelTimer: null,
+  _audioCtx: null,
+  _analyser: null,
+  _silentMs: 0,
 
   start: function (stream) {
     State.audioSegments = [];
     State.mediaStream   = stream;
     State.timerSeconds  = 0;
+    State.maxAudioLevel = 0;
+    State.levelMeterActive = false;
+    State.segmentPeaks = [];
+    State.currentChunkPeak = 0;
     this._startRecorder(stream);
     this._startTimer();
     this._startChunkTimer(stream);
+    this._startLevelMeter(stream);
+  },
+
+  // マイク入力レベルの監視:
+  // - 録音中にレベルバーと使用マイク名を表示
+  // - 連続無音が続いたら警告（マイク選択ミス・OS権限の問題を録音中に気付けるように）
+  // - セッション全体のピークを State.maxAudioLevel に記録し、停止時の無音ガードに使う
+  _startLevelMeter: function (stream) {
+    this._stopLevelMeter();
+    var micEl = document.getElementById('recMicName');
+    var track = stream.getAudioTracks && stream.getAudioTracks()[0];
+    if (micEl) micEl.textContent = track ? '🎙 ' + (track.label || '不明なマイク') : '';
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      this._audioCtx = new AC();
+      var src = this._audioCtx.createMediaStreamSource(stream);
+      this._analyser = this._audioCtx.createAnalyser();
+      this._analyser.fftSize = 1024;
+      src.connect(this._analyser);
+    } catch (e) {
+      console.warn('[VSS] レベルメーター初期化失敗:', e);
+      this._audioCtx = null;
+      this._analyser = null;
+      return;
+    }
+    State.levelMeterActive = true;
+    this._silentMs = 0;
+    var data = new Uint8Array(this._analyser.fftSize);
+    var self = this;
+    this._levelTimer = setInterval(function () {
+      if (!self._analyser) return;
+      self._analyser.getByteTimeDomainData(data);
+      var peak = 0;
+      for (var i = 0; i < data.length; i++) {
+        var v = Math.abs(data[i] - 128) / 128;
+        if (v > peak) peak = v;
+      }
+      if (peak > State.maxAudioLevel) State.maxAudioLevel = peak;
+      if (peak > State.currentChunkPeak) State.currentChunkPeak = peak;
+      var bar = document.getElementById('recLevelBar');
+      if (bar) bar.style.width = Math.min(100, Math.round(peak * 140)) + '%';
+      self._silentMs = (peak < SILENCE_PEAK_THRESHOLD) ? self._silentMs + 200 : 0;
+      var warn = document.getElementById('recSilenceWarn');
+      if (warn) warn.classList.toggle('active', self._silentMs >= SILENCE_WARN_MS);
+    }, 200);
+  },
+
+  _stopLevelMeter: function () {
+    if (this._levelTimer) { clearInterval(this._levelTimer); this._levelTimer = null; }
+    if (this._audioCtx) { try { this._audioCtx.close(); } catch (e) {} }
+    this._audioCtx = null;
+    this._analyser = null;
+    this._silentMs = 0;
+    var bar = document.getElementById('recLevelBar');
+    if (bar) bar.style.width = '0%';
+    var warn = document.getElementById('recSilenceWarn');
+    if (warn) warn.classList.remove('active');
   },
 
   _startRecorder: function (stream) {
@@ -394,6 +598,9 @@ var Recording = {
     mr.onstop = function () {
       var blob = new Blob(chunks, { type: 'audio/webm' });
       State.audioSegments.push(blob);
+      // このセグメント録音中のピーク音量を記録（無音セグメントの除外判定に使う）
+      State.segmentPeaks.push(State.currentChunkPeak);
+      State.currentChunkPeak = 0;
     };
     mr.start(1000);
     State.mediaRecorder = mr;
@@ -427,6 +634,7 @@ var Recording = {
 
   pause: function () {
     this._stopChunkTimer();
+    this._stopLevelMeter();
     if (State.mediaRecorder && State.mediaRecorder.state === 'recording') {
       State.mediaRecorder.stop();
     }
@@ -439,6 +647,7 @@ var Recording = {
       this._startRecorder(State.mediaStream);
       this._startTimer();
       this._startChunkTimer(State.mediaStream);
+      this._startLevelMeter(State.mediaStream);
     }
   },
 
@@ -446,6 +655,7 @@ var Recording = {
     var self = this;
     return new Promise(function (resolve) {
       self._stopChunkTimer();
+      self._stopLevelMeter();
       clearInterval(State.timerInterval);
       State.timerInterval = null;
 
@@ -494,56 +704,124 @@ async function callLLM(systemPrompt, userContent) {
   if (provider === 'claude') {
     var anthropicKey = Settings.get('anthropic_key');
     if (!anthropicKey) throw new Error('Anthropic APIキーが設定されていません');
-    var res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': anthropicKey,
-        'anthropic-version': '2023-06-01',
-        'anthropic-dangerous-direct-browser-access': 'true'
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 8192,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: userContent }]
-      })
-    });
+    var res;
+    try {
+      res = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': anthropicKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          max_tokens: 8192,
+          system: systemPrompt,
+          messages: [{ role: 'user', content: userContent }]
+        })
+      }, 120000);
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Claude: リクエストがタイムアウトまたはキャンセルされました。');
+      throw e;
+    }
     var data = await res.json();
     if (data.error) throw new Error('Claude: ' + (data.error.message || JSON.stringify(data.error)));
-    if (!data.content || !data.content[0]) throw new Error('Claude からの応答が不正です');
-    return data.content[0].text.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
+    // content配列からテキストブロックを探す（textが無いブロックが先頭に来ることがある）
+    var textBlock = (data.content || []).filter(function (b) { return b && typeof b.text === 'string'; })[0];
+    if (!textBlock) throw new Error('Claude からの応答が不正です');
+    return textBlock.text.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
   } else {
     var apiKey = Settings.get('api_key');
     if (!apiKey) throw new Error('OpenAI APIキーが設定されていません');
-    var res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-      body: JSON.stringify({
-        model: 'gpt-4.1-mini',
-        messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]
-      })
-    });
-    var data = await res.json();
-    if (data.error) throw new Error('GPT: ' + (data.error.message || JSON.stringify(data.error)));
-    if (!data.choices || !data.choices[0]) throw new Error('GPTからの応答が不正です');
-    return data.choices[0].message.content.trim();
+    var res2;
+    try {
+      res2 = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+        body: JSON.stringify({
+          model: 'gpt-4.1-mini',
+          messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]
+        })
+      }, 120000);
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('GPT: リクエストがタイムアウトまたはキャンセルされました。');
+      throw e;
+    }
+    var data2 = await res2.json();
+    if (data2.error) throw new Error('GPT: ' + (data2.error.message || JSON.stringify(data2.error)));
+    if (!data2.choices || !data2.choices[0]) throw new Error('GPTからの応答が不正です');
+    return coerceToText(data2.choices[0].message.content).trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
   }
 }
 
 // ─── AI ──────────────────────────────────────────────────────
 var AI = {
+  // Whisperに渡す用語ヒント。
+  // 注意: Whisperは無音・小音量の音声に対してこのプロンプトをほぼそのまま
+  // 出力する「プロンプトエコー」を起こすことがある（例: 会話と無関係に
+  // 「コアワクチン、ノンコアワクチン、レプトスピラ…」が文字起こしに混入する）。
+  // そのため用語はここで一元管理し、stripPromptEcho() で混入を検出・除去する。
+  WHISPER_HINT_TERMS: {
+    '薬': ['アポキル','リブレラ','ソレンシア','シンパリカ','ネクスガード','セレニア','プレドニゾロン','ピモベンダン','フォルテコール','フロセミド','アモキシシリン','セファレキシン','ガバペンチン'],
+    '病名': ['歯肉炎','歯周病','口内炎','膵炎','鼻炎','外耳炎','膀胱炎','気管虚脱','僧帽弁閉鎖不全症','膝蓋骨脱臼','椎間板ヘルニア','慢性腎臓病','アトピー性皮膚炎','肥満細胞腫','糖尿病'],
+    'ワクチン': ['コアワクチン','ノンコアワクチン','レプトスピラ','抗体価検査','混合ワクチン','狂犬病'],
+    '処置': ['スケーリング','歯石除去','抜歯','皮下輸液','細胞診','スクレーピング','フィラリア検査','麻酔','鎮静'],
+    'フード': ['ロイヤルカナン','ヒルズ','消化器サポート','腎臓サポート']
+  },
+
+  _customTermList: function (customDict) {
+    return customDict
+      ? customDict.split(/\n/).map(function (t) { return t.trim(); }).filter(Boolean)
+      : [];
+  },
+
+  _allHintTerms: function (customDict) {
+    var terms = [];
+    Object.keys(AI.WHISPER_HINT_TERMS).forEach(function (k) {
+      terms = terms.concat(AI.WHISPER_HINT_TERMS[k]);
+    });
+    return terms.concat(AI._customTermList(customDict));
+  },
+
+  // プロンプトエコー対策: 辞書用語の羅列だけでできた文（会話の文脈がない、
+  // 用語＋句読点がほとんどを占める文）を検出して除去する。
+  // 実際の会話で用語が使われた文は文脈語が混ざるため除去されない。
+  stripPromptEcho: function (text, customDict) {
+    if (!text || typeof text !== 'string') return { text: text || '', removedCount: 0 };
+    var terms = AI._allHintTerms(customDict).filter(function (t) { return t.length >= 2; });
+    var removedCount = 0;
+    var cleanedLines = text.split('\n').map(function (line) {
+      var sentences = line.split(/(?<=[。．！!？?])/);
+      var kept = sentences.filter(function (sentence) {
+        var content = sentence.replace(/[\s。．、，,.！!？?：:・「」『』()（）]/g, '');
+        if (content.length < 6) return true;
+        var matchedChars = 0, distinct = 0;
+        terms.forEach(function (t) {
+          var idx = 0, found = false;
+          while ((idx = sentence.indexOf(t, idx)) !== -1) { matchedChars += t.length; idx += t.length; found = true; }
+          if (found) distinct++;
+        });
+        // 2種類以上の辞書用語が登場し、文の6割以上が用語で占められていたらエコーと判断
+        if (distinct >= 2 && matchedChars / content.length >= 0.6) { removedCount++; return false; }
+        return true;
+      });
+      return kept.join('');
+    });
+    return {
+      text: cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+      removedCount: removedCount
+    };
+  },
+
   // Step 1: Whisper
   transcribe: async function (audioBlob, apiKey, customDict) {
-    var customTerms = customDict
-      ? customDict.split(/\n/).filter(function (t) { return t.trim(); }).join('、')
-      : '';
+    var customTerms = AI._customTermList(customDict).join('、');
+    var self = this;
     var prompt = '獣医師の診察会話です。'
-      + '薬：アポキル、リブレラ、ソレンシア、シンパリカ、ネクスガード、セレニア、プレドニゾロン、ピモベンダン、フォルテコール、フロセミド、アモキシシリン、セファレキシン、ガバペンチン。'
-      + '病名：歯肉炎、歯周病、口内炎、膵炎、鼻炎、外耳炎、膀胱炎、気管虚脱、僧帽弁閉鎖不全症、膝蓋骨脱臼、椎間板ヘルニア、慢性腎臓病、アトピー性皮膚炎、肥満細胞腫、糖尿病。'
-      + 'ワクチン：コアワクチン、ノンコアワクチン、レプトスピラ、抗体価検査、混合ワクチン、狂犬病。'
-      + '処置：スケーリング、歯石除去、抜歯、皮下輸液、細胞診、スクレーピング、フィラリア検査、麻酔、鎮静。'
-      + 'フード：ロイヤルカナン、ヒルズ、消化器サポート、腎臓サポート。'
+      + Object.keys(this.WHISPER_HINT_TERMS).map(function (k) {
+          return k + '：' + self.WHISPER_HINT_TERMS[k].join('、') + '。';
+        }).join('')
       + (customTerms ? '院内：' + customTerms + '。' : '');
     var fd = new FormData();
     fd.append('file', audioBlob, 'audio.webm');
@@ -551,11 +829,17 @@ var AI = {
     fd.append('language', 'ja');
     fd.append('temperature', '0');
     fd.append('prompt', prompt.substring(0, 500));
-    var res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + apiKey },
-      body: fd
-    });
+    var res;
+    try {
+      res = await fetchWithTimeout('https://api.openai.com/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + apiKey },
+        body: fd
+      }, 120000);
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Whisper: リクエストがタイムアウトまたはキャンセルされました。音声が大きすぎるか、ネットワークを確認してください。');
+      throw e;
+    }
     var data = await res.json();
     if (data.error) throw new Error('Whisper: ' + (data.error.message || JSON.stringify(data.error)));
     if (!data.text) throw new Error('音声の文字起こしが空でした。録音内容を確認してください。');
@@ -588,6 +872,15 @@ var AI = {
     return results.map(function (r) { return r.text; }).join('\n');
   },
 
+  // ハルシネーションの繰り返しを圧縮
+  // 無音・小音量の音声に対して Whisper が「検査・検査・検査…」のように
+  // 同一フレーズを延々と出力することがある（句読点なしのため detectHallucination では拾えない）。
+  // 1〜30文字のフレーズが5回以上連続していたら1回に圧縮する。
+  collapseRepeats: function (text) {
+    if (!text) return text;
+    return text.replace(/([\s\S]{1,30}?)\1{4,}/g, '$1');
+  },
+
   // ハルシネーション検出（繰り返しフレーズ検出）
   detectHallucination: function (text) {
     var sentences = text.split(/[。．.！!？?\n]+/).filter(function (s) { return s.trim().length > 5; });
@@ -608,12 +901,12 @@ var AI = {
   },
 
   // Step 2: SOAP generation（テキスト補正も統合）
-  generateSOAP: async function (fullText, patient, refData, mode, apiKey) {
-    var specialtyExtra = SOAP.detectSpecialty(fullText, patient ? patient.species : '');
-    var patientContext = patient
-      ? '【対象患者】' + patient.ownerName + ' 様 / ' + patient.animalName
-        + '（' + [patient.species, patient.breed, patient.sex].filter(Boolean).join('・') + '）'
-        + (patient.chartNo ? ' カルテ番号：' + patient.chartNo : '') + '\n'
+  // patientInfo: 「患者情報」欄に貼り付けられたフリーテキスト（保存されない）
+  generateSOAP: async function (fullText, patientInfo, mode) {
+    var specialtyExtra = SOAP.detectSpecialty((patientInfo || '') + '\n' + fullText, '');
+    var patientContext = patientInfo
+      ? '【対象患者】' + patientInfo + '\n'
+        + '（この患者情報の氏名・動物名・IDの表記を正とし、会話中の名前はこの表記で記載すること）\n\n'
       : '';
 
     // テキスト補正指示（SOAP生成に統合）
@@ -621,6 +914,7 @@ var AI = {
       + '入力テキストはWhisper音声認識の生出力です。以下を必ず補正してからカルテ化すること。\n'
       + '- フィラー（えー、あのー、えっと等）は無視すること\n'
       + '- 「ご視聴ありがとうございました」等の配信・動画由来のフレーズは音声認識のノイズなので削除すること\n'
+      + '- 会話の流れと無関係に、薬剤名・ワクチン名・検査名・病名などの専門用語が「、」区切りで羅列されている箇所（例:「コアワクチン、ノンコアワクチン、レプトスピラ、フィラリア検査」）は、音声認識システムの用語辞書が誤って混入したノイズである。カルテに一切記載せず完全に無視すること。実際の会話文の中で言及された用語のみ記載してよい\n'
       + '- 前後の文脈と無関係に唐突に出現する単語やフレーズは誤認識の可能性が高い。文脈に合う語に置換するか削除すること\n'
       + '- 獣医療用語の誤変換を正しい用語に修正して記載すること：\n'
       + '  べん/便 → 弁（心臓の話題）、僧帽便→僧帽弁、三尖便→三尖弁\n'
@@ -666,13 +960,17 @@ var AI = {
         + '- [S]1行目は「主訴：〇〇」の形式で来院理由を端的に1行で書くこと。\n'
         + '- [S]の「問診時」は簡潔な項目を改行区切りでまとめること。\n'
         + '  長文の説明・会話の要約文・獣医師の説明内容は禁止。\n'
-        + '  飼い主からの情報のみ簡潔に。\n'
-        + '- [S]には飼い主の主訴・報告のみ記載。獣医師の所見・判断・説明は[O][A][P]に振り分けること。\n'
+        + '  ご家族からの情報のみ簡潔に。\n'
+        + '- [S]にはご家族の主訴・報告のみ記載。獣医師の所見・判断・説明は[O][A][P]に振り分けること。\n'
+        + '- 振り分けの原則（[S]に入れてはいけないもの）：\n'
+        + '  体重・体温・心拍数などの測定値 → 誰が口にした場合でも[S]ではなく[O]のバイタル行（BW: 等）に記載すること（例:「体重は約3.4kg」→ [O] BW: 3.4 kg）。\n'
+        + '  投薬・点滴・処置を「続ける/変更する/検討する/これまで通り」という今後の方針 → [S]ではなく[P]に記載すること（例:「吐き気止めの点滴はこれまで通り使用」→ [P]）。\n'
+        + '  実施済みの検査結果・診察所見 → [O]。診断・病態の評価 → [A]。\n'
+        + '  [S]に残してよいのは、ご家族が報告した症状・経過・自宅での様子・食事内容のみ。\n'
         + '- [A]は診断名・鑑別診断・病態の評価のみ。治療方針や処置内容は[P]に書く。「何の病気か」だけを書き「何をするか」は書かない。\n'
-        + '- [P]は治療計画・処方・飼い主への指導・次回予定。[A]の診断に対して「何をするか」を書く。\n'
+        + '- [P]は治療計画・処方・ご家族への指導・次回予定。[A]の診断に対して「何をするか」を書く。\n'
         + '- [MEMO]の各項目は会話中で明確に言及された情報のみ記入。推測で埋めないこと。\n\n'
         + patientContext
-        + (refData ? '【対象患者情報】\n' + refData + '\n\n' : '')
         + '# 出力フォーマット（厳守）\n\n'
         + '[S]\n主訴：〇〇\n問診時\n（簡潔な項目を改行区切りで列挙）\n\n食欲：　　元気：　　排尿：　　排便：　　嘔吐：\n\n'
         + '[O]\nBW: ○○ kg　　T: ○○℃　　P: ○○ bpm CM /　　R: ○○ bpm\n\n'
@@ -694,7 +992,6 @@ var AI = {
         + '- [O][A][P][処置・処方・費用]: 見出しのみ出力し中身は完全に空欄。\n'
         + '- 情報がない項目は一切出力しないこと。\n\n'
         + patientContext
-        + (refData ? '【対象患者情報】\n' + refData + '\n\n' : '')
         + '# 出力フォーマット（厳守）\n\n'
         + '[S]\n主訴：〇〇\n問診時\n（簡潔な項目を改行区切りで列挙）\n\n食欲：　　元気：　　排尿：　　排便：　　嘔吐：\n\n'
         + '[O]\n[A]\n[P]\n[処置・処方・費用]\n[MEMO]\n受付：　　TEL: /　予約確定日: /';
@@ -702,28 +999,72 @@ var AI = {
 
     var result = await callLLM(basePrompt, fullText);
     var aiJson;
+    // markdown code fence を除去（callLLMで除去済みだが二重チェック）
+    var cleaned = result.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
     try {
-      aiJson = JSON.parse(result);
+      aiJson = JSON.parse(cleaned);
     } catch (e) {
       // JSONパースに失敗した場合、レスポンスからJSONを抽出
-      var jsonMatch = result.match(/\{[\s\S]*"soap_text"[\s\S]*\}/);
+      var jsonMatch = cleaned.match(/\{[\s\S]*"soap_text"[\s\S]*\}/);
       if (jsonMatch) {
-        aiJson = JSON.parse(jsonMatch[0]);
+        try {
+          aiJson = JSON.parse(jsonMatch[0]);
+        } catch (e2) {
+          console.warn('[VSS] 抽出JSON解析失敗:', e2);
+          aiJson = { soap_text: cleaned, full_log: fullText };
+        }
       } else {
         // JSONが見つからない場合、レスポンス全体をSOAPテキストとして扱う
         console.warn('[VSS] JSON抽出失敗、テキストをSOAPとして使用');
-        aiJson = { soap_text: result, full_log: fullText };
+        aiJson = { soap_text: cleaned, full_log: fullText };
       }
     }
     return {
-      soap_text: SOAP.clean(aiJson.soap_text || aiJson.soap || '生成エラー'),
-      full_log:  aiJson.full_log || fullText
+      soap_text: SOAP.clean(coerceToText(aiJson.soap_text || aiJson.soap) || '生成エラー'),
+      full_log:  coerceToText(aiJson.full_log) || fullText
     };
   },
 
+  // Step 3: カルテ校閲 — 誤変換・ミスの指摘
+  // 会話ログ(音声認識の生出力)と生成カルテを突き合わせてチェックする
+  reviewKarte: async function (fullLog, soapText, patientInfo) {
+    var sys = 'あなたは獣医療カルテの校閲者です。音声認識の生ログと、そこから生成されたカルテを比較し、問題のある箇所を指摘してください。\n\n'
+      + '# チェック観点\n'
+      + '1. 誤変換の疑い: 音声認識特有の誤変換がカルテに残っていないか（例: 僧帽便→僧帽弁、虚勢→去勢、感想→肝臓、暴行→膀胱、採決→採血、天敵→点滴、真っすい→麻酔）。文脈的に不自然な単語も疑うこと。\n'
+      + '2. 数値の疑義: 体重・体温・投薬量・日数・金額が動物種や文脈として妥当か（例: ウサギでBW:13kgは1.3kgの誤認識の疑い、手術時間3分は30分の誤認識の疑い）。会話ログとカルテで数値が食い違っていないか。\n'
+      + '3. 根拠のない記載: カルテに書かれているが会話ログに根拠が見つからない内容（AIの創作・推測の疑い）。特に、会話に出ていないワクチン名・薬剤名・検査名の羅列は音声認識辞書の混入の疑いが高い。\n'
+      + '4. 重要な記載漏れ: 会話ログで明確に言及された処置・処方・数値・次回予定などがカルテから抜けていないか。\n'
+      + '5. 取り違え: 左右・部位・薬品名・投与経路などの取り違えの疑い。\n'
+      + '6. 振り分けミス: 体重・体温などの測定値が[S]に書かれていないか（正しくは[O]）。投薬・点滴の継続/変更など今後の方針が[S]に書かれていないか（正しくは[P]）。\n\n'
+      + '# ルール\n'
+      + '- 出力はJSON形式 { "issues": [ { "type": "誤変換|数値|根拠なし|記載漏れ|取り違え|振り分けミス", "severity": "high|medium|low", "location": "[S]等のセクション名", "text": "カルテ内の該当箇所（原文のまま短く）", "issue": "何が問題か（簡潔に）", "suggestion": "修正案" } ] }\n'
+      + '- 確信が持てなくても疑わしければ挙げること（severityをlowにする）。\n'
+      + '- 問題がなければ空配列 { "issues": [] } を返すこと。無理に指摘をひねり出さない。\n'
+      + '- 指摘は重要度順に最大10件まで。\n'
+      + '- 記載漏れの場合は "text" に会話ログ側の該当発言を入れること。\n'
+      + (patientInfo ? '\n【対象患者】' + patientInfo + '\n' : '');
+
+    var user = '【音声認識の生ログ】\n' + fullLog + '\n\n【生成されたカルテ】\n' + soapText;
+    var result = await callLLM(sys, user);
+    var cleaned = result.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
+    var parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (e) {
+      var jsonMatch = cleaned.match(/\{[\s\S]*"issues"[\s\S]*\}/);
+      if (jsonMatch) {
+        try { parsed = JSON.parse(jsonMatch[0]); } catch (e2) { parsed = null; }
+      }
+    }
+    if (!parsed || !Array.isArray(parsed.issues)) {
+      throw new Error('チェック結果の解析に失敗しました');
+    }
+    return parsed.issues.slice(0, 10);
+  },
+
   // Family summary
-  generateFamilySummary: async function (soapText, apiKey) {
-    var sys = 'あなたは飼い主に病状をわかりやすく説明する獣医師アシスタントです。\n'
+  generateFamilySummary: async function (soapText) {
+    var sys = 'あなたはご家族に病状をわかりやすく説明する獣医師アシスタントです。\n'
       + '以下のSOAPカルテをもとに、ご家族に手渡せる「診察のご報告」文書を作成してください。\n\n'
       + '# ルール\n'
       + '- 小学校高学年でも理解できる平易な日本語で書くこと\n'
@@ -747,78 +1088,6 @@ var AI = {
 };
 
 
-// ─── Date Search Helper ─────────────────────────────────────
-var DateSearch = {
-  // Parse various Japanese/numeric date formats into "YYYY-MM-DD" or null
-  parseQuery: function (q) {
-    q = q.trim();
-    var m, month, day, year;
-    var now = new Date();
-    var curYear = now.getFullYear();
-
-    // "2026/3/31" or "2026/03/31" or "2026-3-31"
-    m = q.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
-    if (m) return m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0');
-
-    // "3/31" or "03/31" or "3-31"
-    m = q.match(/^(\d{1,2})[\/\-](\d{1,2})$/);
-    if (m) {
-      month = parseInt(m[1], 10); day = parseInt(m[2], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31)
-        return curYear + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
-    }
-
-    // "20260331" (8 digits)
-    m = q.match(/^(\d{4})(\d{2})(\d{2})$/);
-    if (m) {
-      month = parseInt(m[2], 10); day = parseInt(m[3], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31)
-        return m[1] + '-' + m[2] + '-' + m[3];
-    }
-
-    // "0331" (4 digits, MMDD)
-    m = q.match(/^(\d{2})(\d{2})$/);
-    if (m) {
-      month = parseInt(m[1], 10); day = parseInt(m[2], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31)
-        return curYear + '-' + m[1] + '-' + m[2];
-    }
-
-    // "3月31日" or "03月31日" or "3月31"
-    m = q.match(/^(\d{1,2})月(\d{1,2})日?$/);
-    if (m) {
-      month = parseInt(m[1], 10); day = parseInt(m[2], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31)
-        return curYear + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
-    }
-
-    // "2026年3月31日"
-    m = q.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
-    if (m) {
-      month = parseInt(m[2], 10); day = parseInt(m[3], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31)
-        return m[1] + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
-    }
-
-    return null;
-  },
-
-  // Format "YYYY-MM-DD" to "M月D日"
-  formatJP: function (dateStr) {
-    var parts = dateStr.split('-');
-    return parseInt(parts[1], 10) + '月' + parseInt(parts[2], 10) + '日';
-  },
-
-  // Get visits matching a date string "YYYY-MM-DD"
-  filterVisitsByDate: function (visits, dateStr) {
-    return visits.filter(function (v) {
-      var vDate = (v.date || v.createdAt || '').slice(0, 10);
-      return vDate === dateStr;
-    });
-  }
-};
-
-
 // ─── UI helpers ──────────────────────────────────────────────
 var UI = {
   toast: function (msg, type) {
@@ -830,17 +1099,10 @@ var UI = {
     UI._toastTimer = setTimeout(function () { el.style.display = 'none'; }, 3000);
   },
 
-  showView: function (viewId) {
-    ['viewWelcome', 'viewPatient'].forEach(function (id) {
-      var el = document.getElementById(id);
-      el.classList.toggle('active', id === viewId);
-    });
-  },
-
   showModal: function (which) {
     var overlay = document.getElementById('modalOverlay');
     overlay.classList.add('active');
-    ['patientFormModal', 'settingsModal', 'familySummaryModal', 'csvMappingModal'].forEach(function (id) {
+    ['settingsModal', 'familySummaryModal', 'fixNoteModal'].forEach(function (id) {
       document.getElementById(id).style.display = id === which ? 'block' : 'none';
     });
   },
@@ -852,8 +1114,13 @@ var UI = {
   setProcessing: function (msg) {
     var el = document.getElementById('processingStatus');
     if (msg) {
-      el.textContent = '⚙️ ' + msg;
+      el.innerHTML = '⚙️ ' + msg + ' <button id="cancelProcessBtn" style="margin-left:10px;padding:3px 10px;font-size:11px;border:1px solid #e74c3c;border-radius:4px;background:#fff;color:#e74c3c;cursor:pointer;font-weight:bold;">キャンセル</button>';
       el.classList.add('active');
+      document.getElementById('cancelProcessBtn').onclick = function () {
+        cancelCurrentRequest();
+        UI.setProcessing(null);
+        UI.toast('処理をキャンセルしました', 'info');
+      };
     } else {
       el.classList.remove('active');
       el.textContent = '';
@@ -875,248 +1142,193 @@ var UI = {
     recStatus.classList.toggle('active', state === 'recording');
     pausedSt.classList.toggle('active',  state === 'paused');
     if (state === 'idle') document.getElementById('recTimer').textContent = '00:00';
+  }
+};
+
+
+// ─── 変換の修正メモ（Claude Codeへの修正指示をためて一括コピー）───
+// アプリの挙動改善のためのメモであり患者データではないため localStorage に保存する。
+var FixNotes = {
+  _key: 'vss_fix_notes',
+
+  load: function () {
+    try { return JSON.parse(localStorage.getItem(this._key) || '[]'); }
+    catch (e) { return []; }
+  },
+  _save: function (notes) { localStorage.setItem(this._key, JSON.stringify(notes)); },
+
+  add: function (text) {
+    text = (text || '').trim();
+    if (!text) return;
+    var notes = this.load();
+    notes.push({ text: text, date: new Date().toISOString() });
+    this._save(notes);
+    this.render();
   },
 
-  renderPatientList: async function () {
-    var all  = await DB.patients.getAll();
-    var q    = (document.getElementById('searchInput').value || '').trim();
-    var dateFilterVal = (document.getElementById('dateFilter') || {}).value || '';
-    var infoEl = document.getElementById('dateFilterInfo');
+  remove: function (idx) {
+    var notes = this.load();
+    notes.splice(idx, 1);
+    this._save(notes);
+    this.render();
+  },
 
-    // Determine if we're in date search mode
-    var dateStr = null;
-    var dateSource = ''; // 'search' or 'picker'
+  clear: function () {
+    this._save([]);
+    this.render();
+  },
 
-    // Check date picker first
-    if (dateFilterVal) {
-      dateStr = dateFilterVal; // already YYYY-MM-DD
-      dateSource = 'picker';
+  _fmtDate: function (iso) {
+    var d = new Date(iso);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  },
+
+  render: function () {
+    var notes = this.load();
+    var listEl = document.getElementById('fixNoteList');
+    if (listEl) {
+      var self = this;
+      listEl.innerHTML = notes.length
+        ? notes.map(function (n, i) {
+            return '<div class="fix-note-item">'
+              + '<span class="fix-note-date">' + self._fmtDate(n.date) + '</span>'
+              + '<span class="fix-note-text">' + SOAP._escapeHtml(n.text) + '</span>'
+              + '<button class="fix-note-del" data-idx="' + i + '" title="削除">✕</button>'
+              + '</div>';
+          }).join('')
+        : '<div class="fix-note-empty">まだメモがありません</div>';
     }
-
-    // Check if search query looks like a date (only if no picker date set)
-    if (!dateStr && q) {
-      var parsed = DateSearch.parseQuery(q);
-      if (parsed) {
-        dateStr = parsed;
-        dateSource = 'search';
-      }
+    var badge = document.getElementById('fixNoteBadge');
+    if (badge) {
+      badge.textContent = notes.length;
+      badge.style.display = notes.length ? 'inline-block' : 'none';
     }
+  },
 
-    var list, visitCountMap = {};
-
-    if (dateStr) {
-      // Date search mode: find patients with visits on that date
-      var allVisits = await DB.visits.getAll();
-      var matched = DateSearch.filterVisitsByDate(allVisits, dateStr);
-      var patientIds = {};
-      matched.forEach(function (v) {
-        patientIds[v.patientId] = (patientIds[v.patientId] || 0) + 1;
-      });
-      visitCountMap = patientIds;
-      var ptMap = {};
-      all.forEach(function (p) { ptMap[p.id] = p; });
-      list = Object.keys(patientIds).map(function (pid) { return ptMap[pid]; }).filter(Boolean);
-
-      // Show info badge
-      if (infoEl) {
-        infoEl.textContent = DateSearch.formatJP(dateStr) + ' の診察: ' + matched.length + '件';
-        infoEl.classList.add('active');
-      }
-    } else {
-      // Normal patient search mode
-      var qLower = q.toLowerCase();
-      var keywords = qLower ? qLower.split(/[\s　]+/).filter(Boolean) : [];
-      list = keywords.length ? all.filter(function (p) {
-        var text = [(p.chartNo || ''), (p.ownerName || ''), (p.animalName || ''),
-                    (p.breed || ''), (p.species || '')].join(' ').toLowerCase();
-        return keywords.every(function (kw) { return text.includes(kw); });
-      }) : all;
-
-      // Hide info badge
-      if (infoEl) { infoEl.classList.remove('active'); }
-    }
-
-    // Sort: 死亡患者を下に、生存患者を更新日時の降順で
-    list.sort(function (a, b) {
-      var aDead = a.deadDate ? 1 : 0;
-      var bDead = b.deadDate ? 1 : 0;
-      if (aDead !== bDead) return aDead - bDead;
-      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+  // Claude Codeにそのまま貼り付けられる修正依頼プロンプトを組み立てる
+  buildPrompt: function () {
+    var notes = this.load();
+    if (!notes.length) return '';
+    var self = this;
+    var lines = notes.map(function (n, i) {
+      return (i + 1) + '. [' + self._fmtDate(n.date) + '] ' + n.text;
     });
+    return '# Vets SOAP Scribe 修正依頼（誤変換・不具合の改善）\n\n'
+      + 'この獣医療カルテ作成アプリ「Vets SOAP Scribe」（フォルダ内の app.js が本体。'
+      + '音声を文字起こしし、SOAP形式のカルテを自動生成するプロンプトが実装されています）で、'
+      + '実際の使用中に以下の誤変換・不具合が見つかりました。修正してください。\n\n'
+      + '該当箇所は app.js 内のカルテ生成プロンプト（誤変換補正リストや動物種別の特化指示、'
+      + 'AIチェックのルールなど）にあることが多いです。同様の誤変換が繰り返し起きないよう、'
+      + 'できるだけ一般化したルールとして追加してください。\n\n'
+      + '## 修正依頼一覧\n'
+      + lines.join('\n') + '\n';
+  }
+};
 
-    var el = document.getElementById('patientList');
-    if (!list.length) {
-      var emptyMsg = dateStr
-        ? DateSearch.formatJP(dateStr) + ' の診察記録はありません'
-        : (q ? '該当患者なし' : '患者を登録してください');
-      el.innerHTML = '<div class="no-patients">' + emptyMsg + '</div>';
-      return;
-    }
-    el.innerHTML = list.map(function (p) {
-      var active = p.id === State.currentPatientId ? ' active' : '';
-      var dead = p.deadDate ? ' deceased' : '';
-      var chartLabel = p.chartNo ? p.chartNo : '';
-      var deadBadge = p.deadDate ? '<span class="dead-badge">死亡</span>' : '';
-      var visitBadge = visitCountMap[p.id]
-        ? '<span style="font-size:10px;color:var(--primary);float:right;">' + visitCountMap[p.id] + '件</span>'
-        : '';
-      return '<div class="patient-item' + active + dead + '" data-id="' + p.id + '">'
-        + '<div class="pt-chart-line">' + chartLabel + deadBadge + visitBadge + '</div>'
-        + '<div class="pt-name">' + (p.ownerName || '') + '　<b>' + (p.animalName || '') + '</b></div>'
-        + '</div>';
-    }).join('');
+
+// ─── Session（メモリ内のみ・ウィンドウを閉じると消える）───────
+var Session = {
+  kartes: [],   // { id, soap, fullText, mode, date(Date), patientInfo, copied }
+  _nextId: 1,
+
+  add: function (data) {
+    var karte = {
+      id: this._nextId++,
+      soap: data.soap,
+      fullText: data.fullText,
+      mode: data.mode,
+      date: new Date(),
+      patientInfo: data.patientInfo || '',
+      copied: false
+    };
+    this.kartes.unshift(karte);
+
+    var list = document.getElementById('sessionList');
+    var noVisits = list.querySelector('.no-visits');
+    if (noVisits) noVisits.remove();
+    list.insertAdjacentHTML('afterbegin', this._cardHtml(karte));
+    return karte;
   },
 
-  renderPatientView: async function (patientId) {
-    var p = await DB.patients.get(patientId);
-    if (!p) return;
-
-    // 現在の患者の録音状態を保存（別の患者に切り替える前に）
-    if (State.currentPatientId && State.currentPatientId !== patientId) {
-      // 録音中なら一時停止してから保存
-      if (State.recState === 'recording') {
-        Recording.pause();
-        State.recState = 'paused';
-      }
-      State.saveRecSession();
-    }
-
-    State.currentPatientId = patientId;
-    State.currentPatient   = p;
-
-    // まずビューを切り替え
-    UI.showView('viewPatient');
-
-    // Header
-    var chartLabel = p.chartNo ? 'カルテNo.' + p.chartNo : '';
-    document.getElementById('ptHeaderName').textContent = (p.ownerName || '') + '　' + (p.animalName || '');
-    var details = [chartLabel, p.species, p.breed, p.sex,
-      p.birthDate ? (new Date()).getFullYear() - new Date(p.birthDate).getFullYear() + '歳' : '',
-      p.weight ? p.weight + 'kg' : ''
-    ].filter(Boolean);
-    document.getElementById('ptHeaderDetails').innerHTML =
-      details.map(function (d) { return '<span>' + d + '</span>'; }).join('');
-
-    // 録音状態を復元 or リセット
-    if (State.restoreRecSession(patientId)) {
-      // 保存済みセッションがある → 復元した状態でUI表示
-      UI.setRecordingState(State.recState);
-      if (State.recState === 'paused') {
-        // タイマー表示を復元
-        var m = Math.floor(State.timerSeconds / 60);
-        var s = State.timerSeconds % 60;
-        document.getElementById('recTimer').textContent = String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
-      }
-      // 保留中のSOAP結果があれば表示
-      if (State.pendingVisitData) {
-        document.getElementById('resSoap').value = State.pendingVisitData.soap;
-        document.getElementById('resFull').value = State.pendingVisitData.fullText;
-        document.getElementById('soapResult').style.display = 'block';
-      } else {
-        document.getElementById('soapResult').style.display = 'none';
-      }
-    } else {
-      // 新規 → リセット
-      State.resetRec();
-      UI.setRecordingState('idle');
-      document.getElementById('soapResult').style.display = 'none';
-      document.getElementById('saveVisitBtn').textContent = '💾 カルテに保存';
-      document.getElementById('saveVisitBtn').disabled = false;
-    }
-    UI.setProcessing(null);
-
-    // Visit history
-    try {
-      var visits = await DB.visits.byPatient(patientId);
-      visits.sort(function (a, b) { return (b.date || '').localeCompare(a.date || ''); });
-      var vl = document.getElementById('visitList');
-      if (!visits.length) {
-        vl.innerHTML = '<div class="no-visits">診察履歴はまだありません</div>';
-      } else {
-        vl.innerHTML = visits.map(function (v) { return UI._visitCardHtml(v); }).join('');
-      }
-    } catch (e) {
-      console.warn('[VSS] 診察履歴の読み込みエラー:', e);
-      document.getElementById('visitList').innerHTML = '<div class="no-visits">診察履歴はまだありません</div>';
-    }
-
-    UI.renderPatientList();
+  get: function (id) {
+    id = Number(id);
+    return this.kartes.find(function (k) { return k.id === id; }) || null;
   },
 
-  _visitCardHtml: function (v) {
-    var d   = new Date(v.date || v.createdAt);
+  markCopied: function (id) {
+    var k = this.get(id);
+    if (k) k.copied = true;
+  },
+
+  remove: function (id) {
+    id = Number(id);
+    this.kartes = this.kartes.filter(function (k) { return k.id !== id; });
+    var card = document.querySelector('.visit-card[data-karte-id="' + id + '"]');
+    if (card) card.remove();
+    if (!this.kartes.length) {
+      document.getElementById('sessionList').innerHTML = '<div class="no-visits">まだありません</div>';
+    }
+  },
+
+  hasUncopied: function () {
+    return this.kartes.some(function (k) { return !k.copied; });
+  },
+
+  _cardHtml: function (k) {
+    var esc = function (s) { return SOAP._escapeHtml(s || ''); };
+    var d = k.date;
     var days = ['日','月','火','水','木','金','土'];
-    var dateStr = d.getFullYear() + '年' + (d.getMonth()+1) + '月' + d.getDate() + '日（' + days[d.getDay()] + '）';
-    var modeBadge = v.mode === 'interview'
+    var timeStr = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+    var dateStr = (d.getMonth()+1) + '月' + d.getDate() + '日（' + days[d.getDay()] + '）' + timeStr;
+    var modeBadge = k.mode === 'interview'
       ? '<span class="visit-mode-badge interview">🗣 受付</span>'
       : '<span class="visit-mode-badge soap">🩺 診察</span>';
-    var preview = (v.soap || '').split('\n').find(function (l) { return /・主訴：/.test(l); }) || (v.soap || '').split('\n')[0] || '';
-    preview = preview.replace(/・主訴：/, '').trim();
-    return '<div class="visit-card" data-visit-id="' + v.id + '">'
+    var preview = k.patientInfo
+      || (k.soap.split('\n').find(function (l) { return /主訴：/.test(l); }) || '').replace(/主訴：/, '')
+      || '';
+    return '<div class="visit-card" data-karte-id="' + k.id + '">'
       + '<div class="visit-card-header">'
       + '<span class="visit-date">' + dateStr + '</span>'
       + modeBadge
-      + '<span class="visit-preview">' + preview + '</span>'
+      + '<span class="visit-preview">' + esc(preview.trim()) + '</span>'
       + '<span class="visit-toggle">▼</span>'
       + '</div>'
       + '<div class="visit-card-body">'
-      + '<div class="section-copy-btns" data-visit-id="' + v.id + '">'
+      + '<div class="section-copy-btns">'
       + ['S','O','A','P','処置','MEMO'].map(function (s) {
         return '<button class="section-copy-btn" data-section="' + s + '">' + s + '</button>';
       }).join('')
       + '</div>'
       + '<label class="result-label">カルテ (SOAP)</label>'
-      + '<textarea class="visit-soap-text">' + (v.soap || '') + '</textarea>'
+      + '<textarea class="visit-soap-text">' + esc(k.soap) + '</textarea>'
       + '<label class="result-label mt-8">会話ログ</label>'
-      + '<textarea class="visit-full-text" readonly>' + (v.fullText || '') + '</textarea>'
+      + '<textarea class="visit-full-text" readonly>' + esc(k.fullText) + '</textarea>'
       + '<div class="visit-actions">'
-      + '<button class="btn-sm btn-secondary visit-family-btn" data-visit-id="' + v.id + '">📄 ご家族向け要約</button>'
-      + (v.familySummary ? '<button class="btn-sm btn-secondary visit-show-summary-btn" data-visit-id="' + v.id + '">📋 保存済み要約</button>' : '')
-      + '<button class="btn-sm btn-danger visit-delete-btn" data-visit-id="' + v.id + '">🗑️ 削除</button>'
+      + '<button class="btn-sm btn-modal primary visit-copy-all-btn" data-karte-id="' + k.id + '">📋 まとめてコピー</button>'
+      + '<button class="btn-sm btn-secondary visit-family-btn" data-karte-id="' + k.id + '">📄 ご家族向け要約</button>'
+      + '<button class="btn-sm btn-danger visit-delete-btn" data-karte-id="' + k.id + '">🗑️ 削除</button>'
       + '</div>'
       + '</div>'
       + '</div>';
-  },
-
-  prependVisitCard: function (visit) {
-    var vl = document.getElementById('visitList');
-    var noVisits = vl.querySelector('.no-visits');
-    if (noVisits) noVisits.remove();
-    vl.insertAdjacentHTML('afterbegin', UI._visitCardHtml(visit));
-    vl.querySelector('.visit-card').classList.add('expanded');
   }
 };
 
 
 // ─── Family summary ──────────────────────────────────────────
 var FamilySummary = {
-  _currentVisitId: null,
-  _currentSoapText: null,
-
-  open: async function (soapText, visitId) {
-    this._currentVisitId = visitId || null;
-    this._currentSoapText = soapText;
+  open: async function (soapText) {
     document.getElementById('familySummaryContent').style.display = 'none';
     document.getElementById('familySummaryContent').value = '';
     document.getElementById('familySummaryLoading').style.display = 'block';
     document.getElementById('familySummaryActions').style.display = 'none';
     UI.showModal('familySummaryModal');
 
-    var apiKey = Settings.get('api_key');
-    if (!apiKey) { UI.toast('APIキーを設定してください', 'error'); UI.hideModal(); return; }
-
     try {
-      var text = await AI.generateFamilySummary(soapText, apiKey);
+      var text = await AI.generateFamilySummary(soapText);
       document.getElementById('familySummaryContent').value = text;
       document.getElementById('familySummaryLoading').style.display = 'none';
       document.getElementById('familySummaryContent').style.display = 'block';
       document.getElementById('familySummaryActions').style.display = 'flex';
-
-      // Auto-save to visit record
-      if (visitId) {
-        var v = await DB.visits.get(visitId);
-        if (v) { v.familySummary = text; await DB.visits.put(v); }
-      }
     } catch (e) {
       UI.toast('エラー: ' + e.message, 'error');
       UI.hideModal();
@@ -1126,8 +1338,7 @@ var FamilySummary = {
   print: function () {
     var content = document.getElementById('familySummaryContent').value;
     if (!content) return;
-    var patient = State.currentPatient;
-    var title = patient ? patient.ownerName + '　' + patient.animalName : '患者名';
+    var title = document.getElementById('patientInfoInput').value.trim() || '患者名';
     var today  = new Date();
     var dateStr = today.getFullYear() + '年' + (today.getMonth()+1) + '月' + today.getDate() + '日';
 
@@ -1165,23 +1376,105 @@ var FamilySummary = {
 };
 
 
-// ─── Main recording flow ──────────────────────────────────────
-async function runProcessWithAI(audioSegments) {
-  var apiKey  = Settings.get('api_key');
-  var mode    = document.getElementById('modeSelect').value;
-  var patient = State.currentPatient;
+// ─── AIチェック（誤変換・ミス指摘パネル）──────────────────────
+var AICheck = {
+  _running: false,
 
-  // 患者コンテキストのみ生成（全マスタデータは送らない）
-  var patientRef = '';
-  if (patient) {
-    var parts = [patient.chartNo, patient.ownerName, patient.animalName,
-                 patient.species, patient.breed, patient.sex].filter(Boolean);
-    patientRef = parts.join(', ');
-    if (patient.weight) patientRef += ', 体重:' + patient.weight + 'kg';
-    if (patient.birthDate) patientRef += ', 生年月日:' + patient.birthDate;
+  reset: function () {
+    document.getElementById('aiCheckPanel').style.display = 'none';
+    document.getElementById('aiCheckList').innerHTML = '';
+    document.getElementById('aiCheckStatus').textContent = '';
+    document.getElementById('aiCheckStatus').className = '';
+  },
+
+  // カルテ生成後に自動実行。再チェックボタンからも呼ばれる
+  run: async function () {
+    if (this._running) return;
+    var soap    = document.getElementById('resSoap').value;
+    var fullLog = document.getElementById('resFull').value;
+    if (!soap.trim() || !fullLog.trim()) return;
+
+    var panel  = document.getElementById('aiCheckPanel');
+    var status = document.getElementById('aiCheckStatus');
+    var list   = document.getElementById('aiCheckList');
+    var btn    = document.getElementById('rerunCheckBtn');
+
+    this._running = true;
+    panel.style.display = 'block';
+    status.textContent = 'AIが会話ログとカルテを突き合わせてチェック中...';
+    status.className = 'checking';
+    list.innerHTML = '';
+    btn.disabled = true;
+
+    try {
+      var karte = Session.get(State.currentKarteId);
+      var issues = await AI.reviewKarte(fullLog, soap, karte ? karte.patientInfo : '');
+      status.textContent = '';
+      status.className = '';
+      this._render(issues);
+    } catch (e) {
+      console.error('[VSS] AIチェックエラー:', e);
+      status.textContent = '❌ チェック失敗: ' + e.message + '（「再チェック」で再試行できます）';
+      status.className = 'error';
+    } finally {
+      this._running = false;
+      btn.disabled = false;
+    }
+  },
+
+  _render: function (issues) {
+    var esc = SOAP._escapeHtml.bind(SOAP);
+    var list = document.getElementById('aiCheckList');
+    if (!issues.length) {
+      list.innerHTML = '<div class="ai-check-ok">✅ 誤変換・ミスの疑いは見つかりませんでした</div>';
+      return;
+    }
+    var order = { high: 0, medium: 1, low: 2 };
+    var rank = function (s) { return order[s] !== undefined ? order[s] : 9; };
+    issues.sort(function (a, b) { return rank(a.severity) - rank(b.severity); });
+    var icons = { '誤変換': '🔤', '数値': '🔢', '根拠なし': '❓', '記載漏れ': '📝', '取り違え': '⇄', '振り分けミス': '🗂' };
+    list.innerHTML = issues.map(function (it) {
+      var sev = /^(high|medium|low)$/.test(it.severity) ? it.severity : 'low';
+      var fixText = (it.type || 'その他') + '（' + (it.location || '') + '）: '
+        + (it.text ? '「' + it.text + '」— ' : '') + (it.issue || '')
+        + (it.suggestion ? ' → ' + it.suggestion : '');
+      return '<div class="ai-issue ' + sev + '" data-quote="' + esc(it.text || '') + '">'
+        + '<button class="issue-add-fix" data-fix-text="' + esc(fixText) + '">＋メモ</button>'
+        + '<span class="issue-tag">' + (icons[it.type] || '⚠️') + ' ' + esc(it.type || 'その他') + '</span>'
+        + '<span class="issue-loc">' + esc(it.location || '') + '</span>'
+        + (it.text ? '<span class="issue-quote">' + esc(it.text) + '</span> — ' : '')
+        + esc(it.issue || '')
+        + (it.suggestion ? '<span class="issue-fix">→ ' + esc(it.suggestion) + '</span>' : '')
+        + '</div>';
+    }).join('');
+  },
+
+  // 指摘クリックでカルテ内の該当箇所を選択表示
+  locate: function (quote) {
+    if (!quote) return;
+    var ta = document.getElementById('resSoap');
+    var idx = ta.value.indexOf(quote);
+    if (idx === -1) { UI.toast('カルテ内に該当箇所が見つかりません（編集済み？）', 'info'); return; }
+    ta.focus();
+    ta.setSelectionRange(idx, idx + quote.length);
+    // 選択位置までスクロール（行数×行高で概算）
+    var lines = ta.value.slice(0, idx).split('\n').length;
+    var lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+    ta.scrollTop = Math.max(0, (lines - 3) * lineHeight);
   }
+};
 
-  if (!apiKey) { UI.toast('設定からAPIキーを入力してください', 'error'); return; }
+
+// ─── Main recording flow ──────────────────────────────────────
+async function runProcessWithAI(audioSegments, extraWarnings) {
+  var apiKey  = Settings.get('api_key');
+  var provider = Settings.get('llm_provider') || 'openai';
+  var mode    = document.getElementById('modeSelect').value;
+  var patientInfo = document.getElementById('patientInfoInput').value.trim();
+  console.log('[VSS] runProcessWithAI: segments=' + audioSegments.length + ', provider=' + provider + ', apiKey=' + (apiKey ? '設定済み' : '未設定'));
+
+  if (!apiKey) { UI.setProcessing(null); UI.toast('設定からOpenAI APIキー（音声認識用）を入力してください', 'error'); return; }
+  if (provider === 'claude' && !Settings.get('anthropic_key')) { UI.setProcessing(null); UI.toast('設定からAnthropic APIキーを入力してください', 'error'); return; }
 
   try {
     var segCount = audioSegments.length;
@@ -1190,25 +1483,61 @@ async function runProcessWithAI(audioSegments) {
       UI.setProcessing('Whisperで文字起こし中... (' + done + '/' + total + ' セグメント)');
     });
 
+    var hallucinationWarnings = (extraWarnings || []).slice();
+
+    // Whisperプロンプトエコー（用語辞書の羅列が文字起こしに混入する現象）を除去
+    var echo = AI.stripPromptEcho(rawText, Settings.get('custom_dict'));
+    if (echo.removedCount) {
+      console.warn('[VSS] Whisperプロンプトエコーを除去: ' + echo.removedCount + '箇所');
+      hallucinationWarnings.push('会話と無関係な用語の羅列（ワクチン名・薬剤名等）が' + echo.removedCount + '箇所混入していたため除去しました。無音区間でWhisperが用語辞書をそのまま出力する既知の現象です');
+      rawText = echo.text;
+    }
+
     // ハルシネーション検出
-    var hallucinationWarnings = AI.detectHallucination(rawText);
+    hallucinationWarnings = hallucinationWarnings.concat(AI.detectHallucination(rawText));
+
+    // 繰り返しハルシネーション（「検査・検査・検査…」等）を圧縮
+    var collapsed = AI.collapseRepeats(rawText);
+    if (collapsed.length < rawText.length * 0.6) {
+      console.warn('[VSS] Whisperの繰り返しハルシネーションを圧縮: ' + rawText.length + ' → ' + collapsed.length + '文字');
+      hallucinationWarnings.push('音声認識結果の大部分が同一フレーズの繰り返しでした。繰り返し部分は除去済みです。除去された区間の会話はカルテに反映できていない可能性があるため、会話ログとカルテを見比べて確認してください');
+      // レベルメーターの実測値で原因を切り分ける（むやみにマイク故障を疑わせない）
+      if (State.levelMeterActive && State.maxAudioLevel >= SILENCE_PEAK_THRESHOLD * 5) {
+        hallucinationWarnings.push('録音自体には音が入っていました（マイクの故障ではありません）。診察中の無音・小声の時間帯に音声認識が繰り返しを出力する既知の現象です');
+      } else {
+        hallucinationWarnings.push('マイク入力が弱かった可能性があります。録音中に「音声レベルバー」が動いているか／Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれているか／AirPods・iPhone等に入力が切り替わっていないかを確認してください');
+      }
+    }
+    rawText = collapsed;
     if (hallucinationWarnings.length) {
       console.warn('[VSS] ハルシネーション検出:', hallucinationWarnings);
     }
 
+    // 圧縮後にほぼ中身が残らない場合、音声が録れていない（無音）と判断して中断
+    if (rawText.replace(/[\s。、．・…]/g, '').length < 10) {
+      UI.setProcessing(null);
+      var silentMsg = '❌ 音声をほとんど聞き取れませんでした。マイクに音声が入っていない可能性があります。<br>'
+        + '・録音中に「音声レベルバー」が動いているか確認してください<br>'
+        + '・Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれ、入力レベルが動くか確認してください<br>'
+        + '・Chromeのマイク設定（chrome://settings/content/microphone）で使用デバイスを確認してください';
+      var silentEl = document.getElementById('missingWarning');
+      if (silentEl) { silentEl.innerHTML = silentMsg; silentEl.style.display = 'block'; }
+      UI.toast('音声を聞き取れませんでした。マイクを確認してください', 'error');
+      return;
+    }
+
     UI.setProcessing('SOAPカルテを生成中...');
-    var result = await AI.generateSOAP(rawText, patient, patientRef, mode, apiKey);
+    var result = await AI.generateSOAP(rawText, patientInfo, mode);
 
     UI.setProcessing(null);
 
-    // Show result（保存ボタンをリセット）
+    // Show result
     document.getElementById('resSoap').value = result.soap_text;
     document.getElementById('resFull').value = result.full_log;
     document.getElementById('soapResult').style.display = 'block';
-    document.getElementById('saveVisitBtn').textContent = '💾 カルテに保存';
-    document.getElementById('saveVisitBtn').disabled = false;
 
-    var warnings = SOAP.checkMissing(result.soap_text, mode, patient);
+    var species = SOAP.detectSpeciesFromText(patientInfo);
+    var warnings = SOAP.checkMissing(result.soap_text, mode, species ? { species: species } : null);
     // ハルシネーション警告を追加
     if (hallucinationWarnings.length) {
       warnings = hallucinationWarnings.map(function (w) { return '⚠️ ' + w; }).concat(warnings);
@@ -1217,475 +1546,53 @@ async function runProcessWithAI(audioSegments) {
     if (warnings.length) { warnEl.innerHTML = warnings.join('<br>'); warnEl.style.display = 'block'; }
     else { warnEl.style.display = 'none'; }
 
-    // Save to state for later DB save
-    State.pendingVisitData = { soap: result.soap_text, fullText: result.full_log, mode: mode };
+    // メモリ内セッションに追加（保存はしない — Stockへの貼り付けが正）
+    var karte = Session.add({ soap: result.soap_text, fullText: result.full_log, mode: mode, patientInfo: patientInfo });
+    State.currentKarteId = karte.id;
 
-    // Auto-save if patient is selected
-    if (patient) await saveCurrentVisit();
-
-    // Cloud sync — Google Sheets 自動保存
-    var gasUrl = Settings.get('gas_url');
-    if (gasUrl) {
-      var pt = patient || {};
-      fetch(gasUrl, {
-        method:  'POST',
-        mode:    'no-cors',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date:       new Date().toLocaleString('ja-JP'),
-          chartNo:    pt.chartNo    || '',
-          ownerName:  pt.ownerName  || '',
-          animalName: pt.animalName || '',
-          mode:       mode,
-          soap:       result.soap_text,
-          fullText:   result.full_log
-        })
-      }).catch(function (err) {
-        console.warn('[VSS] GAS送信エラー:', err);
-      });
-    }
+    // 誤変換・ミスチェックを自動実行（バックグラウンド、コピー操作をブロックしない）
+    AICheck.reset();
+    AICheck.run();
 
   } catch (e) {
     UI.setProcessing(null);
+    console.error('[VSS] runProcessWithAI エラー:', e);
     UI.toast('エラー: ' + e.message, 'error');
-    console.error('[VSS]', e);
+    // エラーを目立たせる（toastは3秒で消えるため）
+    var errEl = document.getElementById('missingWarning');
+    if (errEl) { errEl.innerHTML = '❌ ' + e.message; errEl.style.display = 'block'; }
   }
 }
-
-async function saveCurrentVisit() {
-  if (!State.pendingVisitData || !State.currentPatientId) return;
-  var visit = {
-    id:        crypto.randomUUID(),
-    patientId: State.currentPatientId,
-    date:      new Date().toISOString(),
-    soap:      State.pendingVisitData.soap,
-    fullText:  State.pendingVisitData.fullText,
-    mode:      State.pendingVisitData.mode,
-    familySummary: '',
-    createdAt: new Date().toISOString()
-  };
-  await DB.visits.add(visit);
-
-  // Update patient updatedAt
-  var p = await DB.patients.get(State.currentPatientId);
-  if (p) { p.updatedAt = new Date().toISOString(); await DB.patients.put(p); }
-
-  UI.prependVisitCard(visit);
-  UI.toast('カルテに保存しました ✅', 'success');
-  State.pendingVisitData = null;
-  // 保存後も結果を表示し続ける（コピー・確認できるように）
-  var saveBtn = document.getElementById('saveVisitBtn');
-  saveBtn.textContent = '✅ 保存済み';
-  saveBtn.disabled = true;
-  UI.renderPatientList();
-}
-
-
-// ─── CSV Sync ─────────────────────────────────────────────────
-var CSVSync = {
-  _fileHandle: null,
-  _headers: [],
-  _rows: [],
-  _mapping: null,
-  _autoTimer: null,
-  _interval: 120,
-
-  loadConfig: async function () {
-    try {
-      var handle   = await DB.settings.get('csvFileHandle');
-      var mapping  = await DB.settings.get('csvMapping');
-      var interval = await DB.settings.get('csvInterval');
-      if (handle)   this._fileHandle = handle;
-      if (mapping)  this._mapping = mapping;
-      if (interval != null) this._interval = interval;
-      if (this._fileHandle && this._mapping) {
-        this.updateStatus('設定済み — 同期待機中');
-        this.startAutoSync();
-      }
-    } catch (e) { /* ignore on first launch */ }
-  },
-
-  handleDroppedFile: async function (file) {
-    try {
-      var text = await this._readFileText(file);
-      var parsed = this._parseCSV(text);
-      this._headers = parsed.headers;
-      this._rows    = parsed.rows;
-      this._fileHandle = null;
-
-      if (!this._rows.length) { UI.toast('CSVが空です', 'error'); return; }
-
-      // 自動検出を試みる
-      var autoMap = this._detectColumns(this._headers);
-
-      // 飼い主名 or 動物名が検出できた → 即インポート（マッピングモーダルをスキップ）
-      if (autoMap.ownerName >= 0 || autoMap.animalName >= 0) {
-        this._mapping = autoMap;
-        await DB.settings.put('csvMapping', autoMap);
-        var result = await this.upsertPatients();
-        var msg = file.name + ' — 追加:' + result.added + '件　更新:' + result.updated + '件';
-        this.updateStatus('✅ ' + msg);
-        UI.toast('CSV読み込み完了 — 追加:' + result.added + '件 更新:' + result.updated + '件', 'success');
-        await UI.renderPatientList();
-        // ドロップゾーンを読み込み済み表示に
-        var dropZone = document.getElementById('csvDropZone');
-        if (dropZone) {
-          dropZone.classList.add('loaded');
-          dropZone.innerHTML = '<span class="drop-icon">✅</span>'
-            + file.name
-            + '<div class="csv-patient-count">' + this._rows.length + '件の患者データ読み込み済み</div>';
-        }
-        // 検索フィールドにフォーカス
-        var searchEl = document.getElementById('searchInput');
-        if (searchEl) { searchEl.focus(); searchEl.placeholder = '🔍 カルテ番号 / 飼い主名 / 動物名 で検索'; }
-      } else {
-        // 自動検出できない場合はマッピングモーダルを表示
-        this.showMappingModal();
-        var fileInfo = document.getElementById('csvFileInfo');
-        if (fileInfo) fileInfo.textContent = '📄 ' + file.name + '　（' + this._rows.length + '行 / ' + this._headers.length + '列）';
-      }
-    } catch (e) {
-      UI.toast('CSV読み込みエラー: ' + e.message, 'error');
-    }
-  },
-
-  pickFile: async function () {
-    if (!window.showOpenFilePicker) {
-      UI.toast('このブラウザはFile System Access APIに対応していません。Chromeをお使いください。', 'error');
-      return;
-    }
-    try {
-      var handles = await window.showOpenFilePicker({
-        types: [{ description: 'CSV', accept: { 'text/csv': ['.csv'], 'text/plain': ['.csv'] } }],
-        multiple: false
-      });
-      this._fileHandle = handles[0];
-      await DB.settings.put('csvFileHandle', this._fileHandle);
-      var ok = await this.readAndParse();
-      if (ok) this.showMappingModal();
-    } catch (e) {
-      if (e.name !== 'AbortError') UI.toast('ファイル選択エラー: ' + e.message, 'error');
-    }
-  },
-
-  readAndParse: async function () {
-    if (!this._fileHandle) return false;
-    try {
-      var file = await this._fileHandle.getFile();
-      var text = await this._readFileText(file);
-      var parsed = this._parseCSV(text);
-      this._headers = parsed.headers;
-      this._rows    = parsed.rows;
-      return true;
-    } catch (e) {
-      this.updateStatus('⚠️ ファイル読み込みエラー');
-      console.warn('[CSVSync] readAndParse error:', e);
-      return false;
-    }
-  },
-
-  _readFileText: function (file) {
-    return new Promise(function (resolve, reject) {
-      // Try Shift_JIS first (common in Japanese vet software)
-      var r1 = new FileReader();
-      r1.onload = function (e) {
-        var text = e.target.result;
-        // Heuristic: if Shift_JIS decode produced replacement chars, retry as UTF-8
-        if (text.indexOf('\uFFFD') !== -1) {
-          var r2 = new FileReader();
-          r2.onload = function (e2) { resolve(e2.target.result); };
-          r2.onerror = function () { reject(new Error('ファイル読み込み失敗')); };
-          r2.readAsText(file, 'UTF-8');
-        } else {
-          resolve(text);
-        }
-      };
-      r1.onerror = function () { reject(new Error('ファイル読み込み失敗')); };
-      r1.readAsText(file, 'Shift_JIS');
-    });
-  },
-
-  _parseCSV: function (text) {
-    var lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
-      .filter(function (l) { return l.trim(); });
-    if (!lines.length) return { headers: [], rows: [] };
-
-    var parseRow = function (line) {
-      var result = [];
-      var current = '';
-      var inQuotes = false;
-      for (var i = 0; i < line.length; i++) {
-        var ch = line[i];
-        if (ch === '"') {
-          if (inQuotes && line[i + 1] === '"') { current += '"'; i++; }
-          else { inQuotes = !inQuotes; }
-        } else if (ch === ',' && !inQuotes) {
-          result.push(current.trim()); current = '';
-        } else {
-          current += ch;
-        }
-      }
-      result.push(current.trim());
-      return result;
-    };
-
-    var headers = parseRow(lines[0]);
-    var rows    = lines.slice(1).map(parseRow);
-    return { headers: headers, rows: rows };
-  },
-
-  _detectColumns: function (headers) {
-    // ハロペ・各社電カル対応パターン
-    var patterns = {
-      chartNo:    /^karte_number$|カルテ番号|カルテNo|患者番号|患者No|診察券/i,
-      ownerName:  /^owner_name$|飼い主名|飼主名|飼い主|飼主|オーナー名/i,
-      animalName: /^pet_name$|動物名|患者名|ペット名/i,
-      species:    /^species$|種別|種類|動物種|犬猫/i,
-      breed:      /^breed$|品種|犬種|猫種/i,
-      sex:        /^sex$|^gender$|性別/i,
-      birthDate:  /^birth|生年月日|誕生日/i,
-      weight:     /^weight$|体重/i,
-      deadDate:   /^pet_dead_date$|死亡日|死亡/i,
-      // ハロペ固有: カルテ番号生成用
-      ownerNumber: /^owner_number$|飼主番号|顧客番号|オーナー番号/i
-    };
-    var mapping = {};
-    Object.keys(patterns).forEach(function (key) {
-      var idx = -1;
-      for (var i = 0; i < headers.length; i++) {
-        if (patterns[key].test(headers[i])) { idx = i; break; }
-      }
-      mapping[key] = idx;
-    });
-    return mapping;
-  },
-
-  showMappingModal: function () {
-    if (!this._headers.length) { UI.toast('CSVが空です', 'error'); return; }
-
-    var autoMap = this._detectColumns(this._headers);
-    var fname   = this._fileHandle ? this._fileHandle.name : '';
-    var fileInfo = document.getElementById('csvFileInfo');
-    if (fileInfo) fileInfo.textContent = '📄 ' + fname + '　（' + this._rows.length + '行 / ' + this._headers.length + '列）';
-
-    var optHtml = '<option value="-1">（使用しない）</option>'
-      + this._headers.map(function (h, i) {
-        return '<option value="' + i + '">' + h + '</option>';
-      }).join('');
-
-    var fields = ['chartNo','ownerName','animalName','species','breed','sex','birthDate','weight'];
-    fields.forEach(function (f) {
-      var sel = document.getElementById('map-' + f);
-      if (!sel) return;
-      sel.innerHTML = optHtml;
-      sel.value = autoMap[f] >= 0 ? String(autoMap[f]) : '-1';
-    });
-
-    this._renderPreview();
-
-    var intervalSel = document.getElementById('csvIntervalSelect');
-    if (intervalSel) intervalSel.value = String(this._interval);
-
-    UI.showModal('csvMappingModal');
-  },
-
-  _renderPreview: function () {
-    var headers = this._headers;
-    var rows    = this._rows.slice(0, 5);
-    var html = '<thead><tr>'
-      + headers.map(function (h) { return '<th>' + h + '</th>'; }).join('')
-      + '</tr></thead><tbody>'
-      + rows.map(function (r) {
-        return '<tr>' + headers.map(function (_, i) {
-          return '<td>' + (r[i] || '') + '</td>';
-        }).join('') + '</tr>';
-      }).join('')
-      + '</tbody>';
-    var tbl = document.getElementById('csvPreviewTable');
-    if (tbl) tbl.innerHTML = html;
-  },
-
-  importWithMapping: async function () {
-    var fields = ['chartNo','ownerName','animalName','species','breed','sex','birthDate','weight'];
-    var mapping = {};
-    fields.forEach(function (f) {
-      var sel = document.getElementById('map-' + f);
-      mapping[f] = sel ? parseInt(sel.value, 10) : -1;
-    });
-    // ownerNumber は自動検出から引き継ぐ（マッピングモーダルに表示しない）
-    var autoMap = this._detectColumns(this._headers);
-    if (autoMap.ownerNumber >= 0) mapping.ownerNumber = autoMap.ownerNumber;
-    var interval = parseInt((document.getElementById('csvIntervalSelect') || {}).value, 10) || 0;
-
-    this._mapping  = mapping;
-    this._interval = interval;
-    await DB.settings.put('csvMapping', mapping);
-    await DB.settings.put('csvInterval', interval);
-
-    var result = await this.upsertPatients();
-    UI.hideModal();
-
-    var msg = '追加:' + result.added + '件　更新:' + result.updated + '件';
-    this.updateStatus('✅ ' + msg);
-    UI.toast('CSV読み込み完了 — ' + msg, 'success');
-    await UI.renderPatientList();
-
-    // 検索フィールドにフォーカス
-    var searchEl = document.getElementById('searchInput');
-    if (searchEl) { searchEl.focus(); searchEl.placeholder = '🔍 カルテ番号 / 飼い主名 / 動物名 で検索'; }
-
-    this.startAutoSync();
-  },
-
-  upsertPatients: async function () {
-    if (!this._rows.length || !this._mapping) return { added: 0, updated: 0 };
-    var m   = this._mapping;
-    var all = await DB.patients.getAll();
-    var added = 0, updated = 0;
-
-    for (var i = 0; i < this._rows.length; i++) {
-      var row       = this._rows[i];
-      var chartNo   = m.chartNo    >= 0 ? (row[m.chartNo]    || '').trim() : '';
-      var ownerName = m.ownerName  >= 0 ? (row[m.ownerName]  || '').trim() : '';
-      var animalName = m.animalName >= 0 ? (row[m.animalName] || '').trim() : '';
-      // 飼い主名・動物名の両方が空、または「新患」「初診」「テスト」「サポート」行はスキップ
-      if (!ownerName && !animalName) continue;
-      if (/^(初診|新患|テスト|aniwa)/i.test(ownerName)) continue;
-
-      // カルテ番号を XXXXX-XX 形式に正規化（0埋め）
-      if (chartNo) {
-        var parts = chartNo.match(/^(\d+)-(\d+)$/);
-        if (parts) {
-          chartNo = parts[1].padStart(5, '0') + '-' + parts[2].padStart(2, '0');
-        }
-      }
-
-      // ハロペ: karte_numberが空の場合、owner_number から生成を試みる
-      if (!chartNo && m.ownerNumber >= 0) {
-        var ownerNum = (row[m.ownerNumber] || '').trim();
-        if (ownerNum) {
-          var sameOwnerCount = 0;
-          for (var j = 0; j < i; j++) {
-            var prevOwnerNum = (this._rows[j][m.ownerNumber] || '').trim();
-            if (prevOwnerNum === ownerNum) sameOwnerCount++;
-          }
-          chartNo = ownerNum.padStart(5, '0') + '-' + String(sameOwnerCount + 1).padStart(2, '0');
-        }
-      }
-
-      // Find existing patient by chartNo, then by name pair
-      var existing = null;
-      if (chartNo) {
-        existing = all.find(function (p) { return p.chartNo === chartNo; }) || null;
-      }
-      if (!existing && ownerName && animalName) {
-        existing = all.find(function (p) {
-          return p.ownerName === ownerName && p.animalName === animalName;
-        }) || null;
-      }
-
-      var sex       = m.sex       >= 0 ? this._normalizeSex(row[m.sex]           || '') : '';
-      var species   = m.species   >= 0 ? this._normalizeSpecies(row[m.species]   || '') : '';
-      var birthDate = m.birthDate >= 0 ? this._normalizeBirthDate(row[m.birthDate] || '') : '';
-      var weight    = m.weight    >= 0 ? (parseFloat(row[m.weight]) || 0) : 0;
-      var breed     = m.breed     >= 0 ? (row[m.breed] || '').trim() : '';
-      var deadDate  = m.deadDate  >= 0 ? (row[m.deadDate] || '').trim() : '';
-      var now       = new Date().toISOString();
-
-      if (existing) {
-        var changed = false;
-        var upd = function (field, val) { if (val && existing[field] !== val) { existing[field] = val; changed = true; } };
-        upd('chartNo', chartNo); upd('ownerName', ownerName); upd('animalName', animalName);
-        upd('species', species); upd('breed', breed); upd('sex', sex);
-        upd('birthDate', birthDate); upd('deadDate', deadDate);
-        if (weight && existing.weight !== weight) { existing.weight = weight; changed = true; }
-        // deadDateが空になった場合（誤登録の修正）も反映
-        if (!deadDate && existing.deadDate) { existing.deadDate = ''; changed = true; }
-        if (changed) { existing.updatedAt = now; await DB.patients.put(existing); updated++; }
-      } else {
-        var np = {
-          id: crypto.randomUUID(),
-          chartNo:   chartNo || DB.nextChartNo(all),
-          ownerName: ownerName, animalName: animalName,
-          species: species, breed: breed, sex: sex,
-          birthDate: birthDate, weight: weight, deadDate: deadDate,
-          notes: '', createdAt: now, updatedAt: now
-        };
-        await DB.patients.add(np);
-        all.push(np);
-        added++;
-      }
-    }
-    return { added: added, updated: updated };
-  },
-
-  sync: async function () {
-    if (!this._fileHandle || !this._mapping) return;
-    var ok = await this.readAndParse();
-    if (!ok) return;
-    var result = await this.upsertPatients();
-    var now     = new Date();
-    var timeStr = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0');
-    this.updateStatus(timeStr + ' 同期済 追加:' + result.added + ' 更新:' + result.updated);
-    if (result.added > 0 || result.updated > 0) {
-      await UI.renderPatientList();
-      UI.toast('CSV自動同期: 追加' + result.added + '件・更新' + result.updated + '件', 'info');
-    }
-  },
-
-  startAutoSync: function () {
-    this.stopAutoSync();
-    if (this._interval > 0) {
-      var self = this;
-      this._autoTimer = setInterval(function () { self.sync(); }, this._interval * 1000);
-    }
-  },
-
-  stopAutoSync: function () {
-    if (this._autoTimer) { clearInterval(this._autoTimer); this._autoTimer = null; }
-  },
-
-  updateStatus: function (msg) {
-    var el = document.getElementById('csvSyncStatus');
-    if (el) el.textContent = msg;
-  },
-
-  _normalizeSex: function (s) {
-    s = s.trim();
-    if (/去勢/.test(s)) return '雄（去勢済）';
-    if (/不妊|避妊/.test(s)) return '雌（避妊済）';
-    if (/^[MmＭｍ]$|^male$|^雄$|^オス$/i.test(s) || /^[MmＭｍ男]/.test(s)) return '雄';
-    if (/^[FfＦｆ]$|^female$|^雌$|^メス$/i.test(s) || /^[FfＦｆ女]/.test(s)) return '雌';
-    return s;
-  },
-
-  _normalizeSpecies: function (s) {
-    s = s.trim();
-    if (/犬|dog|ドッグ/i.test(s)) return '犬';
-    if (/猫|cat|ネコ|ねこ/i.test(s)) return '猫';
-    if (/うさぎ|ウサギ|rabbit/i.test(s)) return 'うさぎ';
-    if (/鳥|バード|bird|インコ|オウム/i.test(s)) return '鳥';
-    return s;
-  },
-
-  _normalizeBirthDate: function (s) {
-    s = s.trim();
-    var m;
-    m = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
-    if (m) return m[1] + '-' + m[2].padStart(2,'0') + '-' + m[3].padStart(2,'0');
-    m = s.match(/^(\d{4})(\d{2})(\d{2})$/);
-    if (m) return m[1] + '-' + m[2] + '-' + m[3];
-    m = s.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日?$/);
-    if (m) return m[1] + '-' + m[2].padStart(2,'0') + '-' + m[3].padStart(2,'0');
-    return s;
-  }
-};
 
 
 // ─── Events ──────────────────────────────────────────────────
-function bindEvents() {
+function bindEventsSafe() {
+  // Split bindEvents into sections so one failure doesn't block the rest
+  var sections = [
+    bindEvents_settings,
+    bindEvents_modals,
+    bindEvents_recording,
+    bindEvents_results,
+    bindEvents_session,
+    bindEvents_familySummary,
+    bindEvents_fixNotes
+  ];
+  sections.forEach(function (fn, i) {
+    try { fn(); console.log('[VSS] bindEvents section ' + i + ' (' + fn.name + ') OK'); } catch (e) { console.error('[VSS] bindEvents section ' + i + ' (' + fn.name + ') エラー:', e); }
+  });
+  FixNotes.render();
+}
 
-  // Settings
+function readFileText(file) {
+  return new Promise(function (resolve, reject) {
+    var reader = new FileReader();
+    reader.onload  = function () { resolve(reader.result); };
+    reader.onerror = function () { reject(reader.error); };
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function bindEvents_settings() {
   document.getElementById('settingsBtn').addEventListener('click', function () {
     Settings.load();
     UI.showModal('settingsModal');
@@ -1707,7 +1614,7 @@ function bindEvents() {
     if (!refDropZone || !refFileInput || !refDataTextarea) return;
 
     function loadRefDataCSV(file) {
-      CSVSync._readFileText(file).then(function (text) {
+      readFileText(file).then(function (text) {
         var cleaned = text.replace(/^\uFEFF/, '');
         var lines = cleaned.split(/\r?\n/).filter(function (l) { return l.trim(); });
         if (!lines.length) { UI.toast('CSVが空です', 'error'); return; }
@@ -1742,88 +1649,9 @@ function bindEvents() {
       refFileInput.value = '';
     });
   })();
+}
 
-  // New patient
-  document.getElementById('newPatientBtn').addEventListener('click', async function () {
-    var all = await DB.patients.getAll();
-    document.getElementById('fChartNo').value     = DB.nextChartNo(all);
-    document.getElementById('fOwnerName').value   = '';
-    document.getElementById('fAnimalName').value  = '';
-    document.getElementById('fBreed').value       = '';
-    document.getElementById('fSpecies').value     = '犬';
-    document.getElementById('fSex').value         = '';
-    document.getElementById('fBirthDate').value   = '';
-    document.getElementById('fWeight').value      = '';
-    document.getElementById('fNotes').value       = '';
-    document.getElementById('patientFormTitle').textContent = '新規患者登録';
-    document.getElementById('savePatientBtn').dataset.editId = '';
-    UI.showModal('patientFormModal');
-  });
-
-  // Edit patient
-  document.getElementById('editPatientBtn').addEventListener('click', async function () {
-    var p = State.currentPatient;
-    if (!p) return;
-    document.getElementById('fChartNo').value     = p.chartNo    || '';
-    document.getElementById('fOwnerName').value   = p.ownerName  || '';
-    document.getElementById('fAnimalName').value  = p.animalName || '';
-    document.getElementById('fBreed').value       = p.breed      || '';
-    document.getElementById('fSpecies').value     = p.species    || '犬';
-    document.getElementById('fSex').value         = p.sex        || '';
-    document.getElementById('fBirthDate').value   = p.birthDate  || '';
-    document.getElementById('fWeight').value      = p.weight     || '';
-    document.getElementById('fNotes').value       = p.notes      || '';
-    document.getElementById('patientFormTitle').textContent = '患者情報編集';
-    document.getElementById('savePatientBtn').dataset.editId = p.id;
-    UI.showModal('patientFormModal');
-  });
-
-  // Save patient
-  document.getElementById('savePatientBtn').addEventListener('click', async function () {
-    var owner  = document.getElementById('fOwnerName').value.trim();
-    var animal = document.getElementById('fAnimalName').value.trim();
-    if (!owner || !animal) { UI.toast('飼い主名と動物名は必須です', 'error'); return; }
-
-    var editId = this.dataset.editId;
-    var now    = new Date().toISOString();
-    if (editId) {
-      var existing = await DB.patients.get(editId);
-      Object.assign(existing, {
-        chartNo: document.getElementById('fChartNo').value.trim(),
-        ownerName: owner, animalName: animal,
-        species: document.getElementById('fSpecies').value,
-        breed:   document.getElementById('fBreed').value.trim(),
-        sex:     document.getElementById('fSex').value,
-        birthDate: document.getElementById('fBirthDate').value,
-        weight: parseFloat(document.getElementById('fWeight').value) || 0,
-        notes: document.getElementById('fNotes').value.trim(),
-        updatedAt: now
-      });
-      await DB.patients.put(existing);
-      UI.toast('患者情報を更新しました', 'success');
-      UI.hideModal();
-      await UI.renderPatientView(editId);
-    } else {
-      var patient = {
-        id: crypto.randomUUID(),
-        chartNo:   document.getElementById('fChartNo').value.trim(),
-        ownerName: owner, animalName: animal,
-        species:   document.getElementById('fSpecies').value,
-        breed:     document.getElementById('fBreed').value.trim(),
-        sex:       document.getElementById('fSex').value,
-        birthDate: document.getElementById('fBirthDate').value,
-        weight:    parseFloat(document.getElementById('fWeight').value) || 0,
-        notes:     document.getElementById('fNotes').value.trim(),
-        createdAt: now, updatedAt: now
-      };
-      await DB.patients.add(patient);
-      UI.toast('患者を登録しました', 'success');
-      UI.hideModal();
-      await UI.renderPatientView(patient.id);
-    }
-    await UI.renderPatientList();
-  });
-
+function bindEvents_modals() {
   // Modal close buttons
   document.querySelectorAll('[data-close]').forEach(function (btn) {
     btn.addEventListener('click', UI.hideModal);
@@ -1831,39 +1659,9 @@ function bindEvents() {
   document.getElementById('modalOverlay').addEventListener('click', function (e) {
     if (e.target === this) UI.hideModal();
   });
+}
 
-  // Patient list click (delegated)
-  document.getElementById('patientList').addEventListener('click', function (e) {
-    var item = e.target.closest('.patient-item');
-    if (item && !item.classList.contains('deceased')) UI.renderPatientView(item.dataset.id);
-  });
-
-  // Search
-  var searchTimeout;
-  document.getElementById('searchInput').addEventListener('input', function () {
-    clearTimeout(searchTimeout);
-    searchTimeout = setTimeout(UI.renderPatientList, 250);
-  });
-
-  // Date filter
-  document.getElementById('dateFilter').addEventListener('change', function () {
-    UI.renderPatientList();
-  });
-  document.getElementById('dateFilterToday').addEventListener('click', function () {
-    var today = new Date();
-    var y = today.getFullYear();
-    var m = String(today.getMonth() + 1).padStart(2, '0');
-    var d = String(today.getDate()).padStart(2, '0');
-    document.getElementById('dateFilter').value = y + '-' + m + '-' + d;
-    UI.renderPatientList();
-  });
-  document.getElementById('dateFilterClear').addEventListener('click', function () {
-    document.getElementById('dateFilter').value = '';
-    document.getElementById('searchInput').value = '';
-    UI.renderPatientList();
-  });
-
-  // Recording
+function bindEvents_recording() {
   document.getElementById('recStartBtn').addEventListener('click', async function () {
     if (!Settings.get('api_key')) { UI.toast('設定からOpenAI APIキー（音声認識用）を入力してください', 'error'); return; }
     if (Settings.get('llm_provider') === 'claude' && !Settings.get('anthropic_key')) { UI.toast('設定からAnthropic APIキーを入力してください', 'error'); return; }
@@ -1875,12 +1673,23 @@ function bindEvents() {
       return;
     }
     try {
-      var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      var stream = await Mic.getStream();
       Recording.start(stream);
       State.recState = 'recording';
       UI.setRecordingState('recording');
+      // 権限許可後はデバイス名が取得できるようになるため一覧を更新
+      Mic.populate();
     } catch (e) {
-      UI.toast('マイクのアクセスが拒否されました: ' + e.message, 'error');
+      console.error('[VSS] マイクアクセスエラー:', e.name, e.message);
+      UI.toast('マイクのアクセスが拒否されました', 'error');
+      var msg = e.name === 'NotFoundError'
+        ? '❌ マイクが見つかりません。マイクが接続されているか確認してください。'
+        : '❌ マイクへのアクセスが許可されていません。次の2箇所を確認してください。<br>'
+          + '① Macの「システム設定 → プライバシーとセキュリティ → マイク」で Google Chrome にチェックが入っているか<br>'
+          + '② Chromeのアドレスバーに <code>chrome://settings/content/microphone</code> を貼り付けて開き、'
+          + 'このアプリ（chrome-extension://で始まるアドレス）がブロックされていないか（ブロック済みなら削除して許可に）';
+      var errEl = document.getElementById('missingWarning');
+      if (errEl) { errEl.innerHTML = msg; errEl.style.display = 'block'; }
     }
   });
 
@@ -1897,27 +1706,64 @@ function bindEvents() {
   });
 
   document.getElementById('recStopBtn').addEventListener('click', async function () {
+    console.log('[VSS] 停止ボタン押下, recState=' + State.recState);
     State.recState = 'idle';
     UI.setRecordingState('idle');
+    UI.setProcessing('録音データを処理中...');
     var segments = await Recording.stop();
-    State.clearRecSession();
     var totalSize = segments.reduce(function (sum, s) { return sum + s.size; }, 0);
-    console.log('[VSS] 録音停止: totalSize=' + totalSize + ', segments=' + segments.length);
+    console.log('[VSS] 録音停止: totalSize=' + totalSize + ', segments=' + segments.length + ', maxAudioLevel=' + State.maxAudioLevel.toFixed(3));
     if (totalSize < 100) {
+      UI.setProcessing(null);
       UI.toast('録音データがありません。もう一度お試しください。', 'error');
       return;
     }
-    await runProcessWithAI(segments);
+    // 録音全体を通してマイクがほぼ無音だった場合、Whisperに送らず中断する
+    // （無音音声はWhisperが「検査・検査…」のようなハルシネーションを起こすため）
+    if (State.levelMeterActive && State.maxAudioLevel < SILENCE_PEAK_THRESHOLD) {
+      UI.setProcessing(null);
+      var msg = '❌ 録音中にマイクから音声が検出されませんでした。カルテ作成を中断しました。<br>'
+        + '・Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれているか確認してください<br>'
+        + '・iPhoneやAirPods等が入力デバイスとして選ばれていると無音になることがあります<br>'
+        + '・Chromeのマイク設定（chrome://settings/content/microphone）も確認してください';
+      var errEl = document.getElementById('missingWarning');
+      if (errEl) { errEl.innerHTML = msg; errEl.style.display = 'block'; }
+      UI.toast('マイクから音声が検出されませんでした', 'error');
+      return;
+    }
+    // セグメント単位の無音チェック: ほぼ無音のセグメントはWhisperに送らない。
+    // 無音・小音量の音声チャンクはWhisperが同一フレーズの繰り返し等の
+    // ハルシネーションを起こすため、音が入っていたセグメントだけを送る。
+    var extraWarnings = [];
+    if (State.levelMeterActive && State.segmentPeaks.length === segments.length) {
+      var kept = [];
+      var skippedSilent = 0;
+      segments.forEach(function (seg, i) {
+        if (State.segmentPeaks[i] < SILENCE_PEAK_THRESHOLD) skippedSilent++;
+        else kept.push(seg);
+      });
+      if (skippedSilent && kept.length) {
+        console.log('[VSS] 無音セグメントを除外: ' + skippedSilent + '/' + segments.length);
+        segments = kept;
+        extraWarnings.push('録音の一部（' + skippedSilent + '区間）がほぼ無音だったため、文字起こしから除外しました');
+      }
+    }
+    await runProcessWithAI(segments, extraWarnings);
   });
+}
 
-  // Section copy (new visit result)
+function bindEvents_results() {
+  // Section copy (current result) — Stockカルテ書式（見出し付き、Sは日付行付き）でコピー
   document.getElementById('soapResult').addEventListener('click', function (e) {
     var btn = e.target.closest('.section-copy-btn');
     if (!btn) return;
-    var sections = SOAP.parseSections(document.getElementById('resSoap').value);
-    var content  = (sections[btn.dataset.section] || '').replace(/^[・▪■]\s*/gm, '').trim();
+    var soap = document.getElementById('resSoap').value;
+    var now  = new Date();
+    var content = SOAP.formatSectionCopy(soap, btn.dataset.section, now);
     if (!content) return;
-    navigator.clipboard.writeText(content).then(function () {
+    var html = SOAP.formatSectionCopyHtml(soap, btn.dataset.section, now);
+    copyRichText(html, content).then(function () {
+      Session.markCopied(State.currentKarteId);
       btn.classList.add('copied');
       var orig = btn.textContent;
       btn.textContent = '✅';
@@ -1925,46 +1771,135 @@ function bindEvents() {
     });
   });
 
-  // Copy all (Stock)
+  // Copy all (Stock) — リッチテキスト（見出し・区切り線・■箇条書き付き）でコピー
   document.getElementById('copyStockBtn').addEventListener('click', async function () {
-    var soap   = document.getElementById('resSoap').value;
-    var d = new Date();
-    var days = ['日','月','火','水','木','金','土'];
-    var dateStr = d.getFullYear() + String(d.getMonth()+1).padStart(2,'0') + String(d.getDate()).padStart(2,'0') + '（' + days[d.getDay()] + '）';
-    var stockText = SOAP.formatForStock(soap, dateStr);
+    var soap = document.getElementById('resSoap').value;
+    if (!soap.trim()) return;
     try {
-      await navigator.clipboard.writeText(stockText);
+      await copyKarteAllToClipboard(soap, new Date());
+      Session.markCopied(State.currentKarteId);
       UI.toast('Stockにコピーしました', 'success');
     } catch (e) { UI.toast('コピー失敗', 'error'); }
   });
 
-  // Save visit
-  document.getElementById('saveVisitBtn').addEventListener('click', saveCurrentVisit);
-
-  // Family summary (new result)
+  // Family summary (current result)
   document.getElementById('familySummaryNewBtn').addEventListener('click', function () {
     var soap = document.getElementById('resSoap').value;
     if (!soap.trim()) return;
-    FamilySummary.open(soap, null);
+    FamilySummary.open(soap);
   });
 
-  // Visit card events (delegated to visitList)
-  document.getElementById('visitList').addEventListener('click', async function (e) {
+  // AIチェック: 再チェック（カルテを手修正した後にも使える）
+  document.getElementById('rerunCheckBtn').addEventListener('click', function () {
+    AICheck.run();
+  });
+
+  // 完了して収納 — 結果パネルを閉じてリセット。
+  // カルテは「本日のカルテ」のカードに残り、ヘッダークリックで開け閉めできる。
+  document.getElementById('closeResultBtn').addEventListener('click', function () {
+    var karte = Session.get(State.currentKarteId);
+    if (karte) {
+      // パネル上で手修正した内容をカード側に反映してから閉じる
+      var soapNow = document.getElementById('resSoap').value;
+      karte.soap = soapNow;
+      var card = document.querySelector('.visit-card[data-karte-id="' + karte.id + '"]');
+      if (card) {
+        var ta = card.querySelector('.visit-soap-text');
+        if (ta) ta.value = soapNow;
+      }
+    }
+    document.getElementById('resSoap').value = '';
+    document.getElementById('resFull').value = '';
+    var warnEl = document.getElementById('missingWarning');
+    if (warnEl) { warnEl.innerHTML = ''; warnEl.style.display = 'none'; }
+    AICheck.reset();
+    document.getElementById('soapResult').style.display = 'none';
+    State.currentKarteId = null;
+    UI.toast('「本日のカルテ」に収納しました。カードをクリックすると再度開けます', 'success');
+  });
+
+  // AIチェック: 指摘クリックでカルテ内の該当箇所へジャンプ／＋メモで修正メモに追加
+  document.getElementById('aiCheckList').addEventListener('click', function (e) {
+    var addBtn = e.target.closest('.issue-add-fix');
+    if (addBtn) {
+      FixNotes.add(addBtn.dataset.fixText);
+      addBtn.textContent = '✅';
+      addBtn.classList.add('added');
+      UI.toast('修正メモに追加しました', 'success');
+      return;
+    }
+    var item = e.target.closest('.ai-issue');
+    if (item) AICheck.locate(item.dataset.quote);
+  });
+}
+
+function bindEvents_fixNotes() {
+  document.getElementById('fixNoteBtn').addEventListener('click', function () {
+    FixNotes.render();
+    UI.showModal('fixNoteModal');
+  });
+
+  document.getElementById('fixNoteAddBtn').addEventListener('click', function () {
+    var ta = document.getElementById('fixNoteInput');
+    if (!ta.value.trim()) return;
+    FixNotes.add(ta.value);
+    ta.value = '';
+  });
+
+  document.getElementById('fixNoteList').addEventListener('click', function (e) {
+    var delBtn = e.target.closest('.fix-note-del');
+    if (delBtn) FixNotes.remove(Number(delBtn.dataset.idx));
+  });
+
+  document.getElementById('fixNoteClearBtn').addEventListener('click', function () {
+    if (!FixNotes.load().length) return;
+    if (confirm('修正メモを全て削除しますか？')) FixNotes.clear();
+  });
+
+  document.getElementById('fixNoteCopyBtn').addEventListener('click', async function () {
+    var prompt = FixNotes.buildPrompt();
+    if (!prompt) { UI.toast('メモがありません', 'info'); return; }
+    try {
+      await navigator.clipboard.writeText(prompt);
+      UI.toast('コピーしました。Claude Codeに貼り付けてください', 'success');
+    } catch (e) {
+      UI.toast('コピーに失敗しました: ' + e.message, 'error');
+    }
+  });
+}
+
+// カルテ全体をStock書式（リッチ+プレーン）でコピー
+function copyKarteAllToClipboard(soap, dateObj) {
+  var days = ['日','月','火','水','木','金','土'];
+  var dateStr = dateObj.getFullYear() + String(dateObj.getMonth()+1).padStart(2,'0') + String(dateObj.getDate()).padStart(2,'0') + '（' + days[dateObj.getDay()] + '）';
+  var stockText = SOAP.formatForStock(soap, dateStr);
+  var stockHtml = SOAP.formatForStockHtml(soap, dateObj);
+  return copyRichText(stockHtml, stockText);
+}
+
+function bindEvents_session() {
+  // Session card events (delegated)
+  document.getElementById('sessionList').addEventListener('click', async function (e) {
     // Toggle expand
     var header = e.target.closest('.visit-card-header');
     if (header) {
       header.closest('.visit-card').classList.toggle('expanded');
       return;
     }
-    // Section copy (in history)
+
+    var card = e.target.closest('.visit-card');
+    var karteId = card ? card.dataset.karteId : null;
+    var karte = karteId ? Session.get(karteId) : null;
+
+    // Section copy — Stockカルテ書式（Sはそのカルテの日付行付き）
     var copyBtn = e.target.closest('.section-copy-btn');
-    if (copyBtn) {
-      var body  = copyBtn.closest('.visit-card-body');
-      var soap  = body.querySelector('.visit-soap-text').value;
-      var sections = SOAP.parseSections(soap);
-      var content  = (sections[copyBtn.dataset.section] || '').replace(/^[・▪■]\s*/gm, '').trim();
+    if (copyBtn && karte) {
+      var soap = card.querySelector('.visit-soap-text').value;
+      var content = SOAP.formatSectionCopy(soap, copyBtn.dataset.section, karte.date);
       if (!content) return;
-      navigator.clipboard.writeText(content).then(function () {
+      var html = SOAP.formatSectionCopyHtml(soap, copyBtn.dataset.section, karte.date);
+      copyRichText(html, content).then(function () {
+        Session.markCopied(karte.id);
         copyBtn.classList.add('copied');
         var orig = copyBtn.textContent;
         copyBtn.textContent = '✅';
@@ -1972,130 +1907,76 @@ function bindEvents() {
       });
       return;
     }
+
+    // Copy all
+    var copyAllBtn = e.target.closest('.visit-copy-all-btn');
+    if (copyAllBtn && karte) {
+      var soapAll = card.querySelector('.visit-soap-text').value;
+      try {
+        await copyKarteAllToClipboard(soapAll, karte.date);
+        Session.markCopied(karte.id);
+        UI.toast('Stockにコピーしました', 'success');
+      } catch (err) { UI.toast('コピー失敗', 'error'); }
+      return;
+    }
+
     // Family summary
     var familyBtn = e.target.closest('.visit-family-btn');
-    if (familyBtn) {
-      var vid  = familyBtn.dataset.visitId;
-      var v    = await DB.visits.get(vid);
-      if (v) FamilySummary.open(v.soap, vid);
+    if (familyBtn && karte) {
+      var soapF = card.querySelector('.visit-soap-text').value;
+      FamilySummary.open(soapF);
       return;
     }
-    // Show saved summary
-    var showBtn = e.target.closest('.visit-show-summary-btn');
-    if (showBtn) {
-      var vid  = showBtn.dataset.visitId;
-      var v    = await DB.visits.get(vid);
-      if (v && v.familySummary) {
-        document.getElementById('familySummaryContent').value = v.familySummary;
-        document.getElementById('familySummaryLoading').style.display = 'none';
-        document.getElementById('familySummaryContent').style.display = 'block';
-        document.getElementById('familySummaryActions').style.display = 'flex';
-        UI.showModal('familySummaryModal');
-      }
-      return;
-    }
+
     // Delete
     var delBtn = e.target.closest('.visit-delete-btn');
-    if (delBtn) {
-      if (!confirm('この診察記録を削除しますか？')) return;
-      var vid = delBtn.dataset.visitId;
-      await DB.visits.del(vid);
-      delBtn.closest('.visit-card').remove();
-      if (!document.querySelector('.visit-card')) {
-        document.getElementById('visitList').innerHTML = '<div class="no-visits">診察履歴はまだありません</div>';
-      }
+    if (delBtn && karte) {
+      var msg = karte.copied
+        ? 'このカルテを削除しますか？'
+        : 'このカルテはまだコピーされていません。Stockに貼り付け済みですか？\n削除すると復元できません。';
+      if (!confirm(msg)) return;
+      Session.remove(karte.id);
+      if (State.currentKarteId === karte.id) State.currentKarteId = null;
       UI.toast('削除しました', 'info');
     }
   });
+}
 
-  // Family summary modal actions
+function bindEvents_familySummary() {
   document.getElementById('printFamilySummaryBtn').addEventListener('click', function () { FamilySummary.print(); });
   document.getElementById('copyFamilySummaryBtn').addEventListener('click', async function () {
     var text = document.getElementById('familySummaryContent').value;
     await navigator.clipboard.writeText(text);
     UI.toast('コピーしました', 'success');
   });
-
-  // CSV drag & drop (患者CSV)
-  (function () {
-    var csvDropZone = document.getElementById('csvDropZone');
-    var csvFileInputHidden = document.getElementById('csvFileInputHidden');
-    if (!csvDropZone || !csvFileInputHidden) return;
-
-    csvDropZone.addEventListener('dragover', function (e) { e.preventDefault(); csvDropZone.classList.add('dragover'); });
-    csvDropZone.addEventListener('dragleave', function (e) { e.preventDefault(); csvDropZone.classList.remove('dragover'); });
-    csvDropZone.addEventListener('drop', function (e) {
-      e.preventDefault(); csvDropZone.classList.remove('dragover');
-      var files = e.dataTransfer.files;
-      if (files.length && /\.csv$/i.test(files[0].name)) { CSVSync.handleDroppedFile(files[0]); }
-      else { UI.toast('CSVファイルをドロップしてください', 'error'); }
-    });
-    csvDropZone.addEventListener('click', function () { csvFileInputHidden.click(); });
-    csvFileInputHidden.addEventListener('change', function (e) {
-      var file = e.target.files[0];
-      if (file) CSVSync.handleDroppedFile(file);
-      csvFileInputHidden.value = '';
-    });
-  })();
-
-  // CSV import / sync
-  document.getElementById('csvPickBtn').addEventListener('click', function () {
-    CSVSync.pickFile();
-  });
-  document.getElementById('csvRefreshBtn').addEventListener('click', async function () {
-    if (!CSVSync._fileHandle) { UI.toast('まずCSVファイルを選択してください', 'error'); return; }
-    if (!CSVSync._mapping) {
-      var ok = await CSVSync.readAndParse();
-      if (ok) CSVSync.showMappingModal();
-    } else {
-      CSVSync.updateStatus('同期中…');
-      await CSVSync.sync();
-    }
-  });
-  document.getElementById('csvDoImportBtn').addEventListener('click', function () {
-    CSVSync.importWithMapping();
-  });
-  // csvMapping close buttons handled by generic [data-close] listener above
-
-  // CSV export
-  document.getElementById('exportCsvBtn').addEventListener('click', async function () {
-    var patients = await DB.patients.getAll();
-    var visits   = await DB.visits.getAll();
-    var ptMap    = {};
-    patients.forEach(function (p) { ptMap[p.id] = p; });
-    var c = function (t) { return '"' + (t||'').replace(/"/g,'""') + '"'; };
-    var csv = '\uFEFF日時,カルテ番号,飼い主,動物名,モード,SOAP,会話ログ\n';
-    visits.sort(function (a,b) { return (b.date||'').localeCompare(a.date||''); });
-    visits.forEach(function (v) {
-      var p = ptMap[v.patientId] || {};
-      csv += [c(v.date), c(p.chartNo), c(p.ownerName), c(p.animalName), c(v.mode), c(v.soap), c(v.fullText)].join(',') + '\n';
-    });
-    var url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-    var a = document.createElement('a');
-    a.href = url; a.download = 'vss_' + new Date().toISOString().slice(0,10) + '.csv'; a.click();
-    URL.revokeObjectURL(url);
-  });
 }
 
 
-// ─── Init ────────────────────────────────────────────────────
-document.addEventListener('DOMContentLoaded', async function () {
-  if (location.protocol === 'file:') {
-    document.querySelector('#viewWelcome p:last-child').style.background = '#fff3cd';
-    document.querySelector('#viewWelcome p:last-child').style.padding = '10px';
-    document.querySelector('#viewWelcome p:last-child').style.borderRadius = '6px';
+// ─── 未コピーのカルテがある状態での誤クローズを防ぐ ─────────
+// （音声もカルテも保存されないため、貼り忘れて閉じる＝完全消失）
+window.addEventListener('beforeunload', function (e) {
+  if (State.recState !== 'idle' || Session.hasUncopied()) {
+    e.preventDefault();
+    e.returnValue = '';
   }
+});
 
+document.addEventListener('dragover', function (e) { e.preventDefault(); });
+document.addEventListener('drop', function (e) { e.preventDefault(); });
+
+// ─── Init ────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', function () {
   try {
-    await DB.open();
-    Settings.load();
-    try { bindEvents(); } catch (e) { console.error('[VSS] bindEventsエラー:', e); }
-    await UI.renderPatientList();
-    UI.showView('viewWelcome');
-    try { await CSVSync.loadConfig(); } catch (e) { console.error('[VSS] CSVSync初期化エラー:', e); }
-    console.log('[VSS] 起動完了');
+    // 旧バージョン(v2.x)が保存していた患者・診察データを削除する
+    // （v3からはアプリにデータを保存しない方針のため）
+    try { indexedDB.deleteDatabase('VetSOAPDB'); } catch (e) { /* noop */ }
+    try { localStorage.removeItem('vss_gas_url'); } catch (e) { /* noop */ }
+
+    bindEventsSafe();
+    Mic.bind();
+    document.getElementById('soapResult').style.display = 'none';
+    console.log('[VSS] 起動完了（v3: データ非保存モード）');
   } catch (e) {
     console.error('[VSS] 起動エラー:', e);
-    alert('初期化エラー: ' + e.message);
   }
 });
