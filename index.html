@@ -276,6 +276,24 @@
     .section-copy-btn.copied { background: var(--green); color: #fff; border-color: var(--green-dark); }
     .result-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
     #copyStockBtn { background: #2c3e50; color: #fff; }
+    #transcriptList {
+      max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px;
+      background: var(--bg); padding: 4px 6px; font-size: 12px; line-height: 1.6;
+    }
+    #transcriptList:empty { display: none; }
+    .tr-seg { display: flex; gap: 6px; align-items: baseline; padding: 3px 0; border-bottom: 1px dashed #eee; }
+    .tr-seg:last-child { border-bottom: none; }
+    .tr-seg.offtopic { opacity: 0.55; }
+    .tr-time {
+      flex-shrink: 0; font-family: monospace; font-size: 11px; padding: 1px 6px; cursor: pointer;
+      border: 1px solid var(--border); border-radius: 4px; background: #fff; color: var(--primary);
+    }
+    .tr-time:disabled { color: var(--muted); cursor: default; }
+    .tr-speaker { flex-shrink: 0; font-size: 11px; color: var(--muted); min-width: 52px; }
+    .tr-fixed { font-size: 10px; color: var(--orange); border: 1px solid var(--orange); border-radius: 6px; padding: 0 4px; }
+    #transcriptCorrections { font-size: 11px; color: var(--muted); margin: 4px 0; }
+    #transcriptPlayer { width: 100%; height: 32px; margin: 4px 0; }
+    .full-log-details summary { font-size: 11px; color: var(--muted); cursor: pointer; margin: 4px 0; }
     #saveVisitBtn { background: var(--green); color: #fff; }
 
     /* Visit history */
@@ -553,8 +571,12 @@
         <div class="mode-select-row">
           <label>モード：</label>
           <select id="modeSelect">
-            <option value="soap">🩺 診察モード（SOAP全体）</option>
-            <option value="interview">🗣 受付（Sのみ）</option>
+            <option value="soap">🩺 診察（SOAP）</option>
+            <option value="recheck">🔁 再診</option>
+            <option value="interview">🗣 受付問診（Sのみ）</option>
+            <option value="surgery">🏥 手術・麻酔</option>
+            <option value="dental">🦷 歯科</option>
+            <option value="phone">📞 電話相談</option>
           </select>
         </div>
 
@@ -620,10 +642,17 @@
           <button class="section-copy-btn" data-section="処置">処置</button>
           <button class="section-copy-btn" data-section="MEMO">MEMO</button>
         </div>
-        <label class="result-label">会話ログ</label>
-        <textarea id="resFull" readonly></textarea>
+        <label class="result-label">会話ログ（▶ 時刻を押すとその区間の音声を再生。話者は推定です）</label>
+        <div id="transcriptList"></div>
+        <div id="transcriptCorrections"></div>
+        <audio id="transcriptPlayer" controls preload="none"></audio>
+        <details class="full-log-details">
+          <summary>会話ログ（テキスト）</summary>
+          <textarea id="resFull" readonly></textarea>
+        </details>
         <div class="result-actions">
           <button class="btn-sm btn-modal primary" id="copyStockBtn">📋 まとめてコピー</button>
+          <button class="btn-sm btn-secondary" id="appendRecBtn" title="言い忘れや追加の説明を録音して、このカルテに足して作り直します">🎙 追記録音</button>
           <button class="btn-sm btn-secondary" id="familySummaryNewBtn">📄 ご家族向け要約</button>
           <button class="btn-sm btn-secondary" id="closeResultBtn" title="このパネルを閉じて「本日のカルテ」に収納します（カードからいつでも開けます）">📥 完了して収納</button>
         </div>
@@ -661,13 +690,26 @@
       <label>LLMプロバイダー（テキスト処理用）</label>
       <select id="sLlmProvider" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:4px;">
         <option value="openai">OpenAI (GPT-4.1-mini)</option>
-        <option value="claude">Anthropic (Claude Sonnet 4.6)</option>
+        <option value="claude">Anthropic (Claude)</option>
       </select>
-      <div class="form-hint">音声認識（Whisper）は常にOpenAI APIを使用します</div>
+      <div class="form-hint">音声認識は常にOpenAI APIを使用します</div>
+    </div>
+    <div class="form-group">
+      <label>音声認識モデル</label>
+      <select id="sSttModel" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:4px;">
+        <option value="gpt-transcribe">gpt-transcribe（推奨・用語リスト対応）</option>
+        <option value="whisper-1">whisper-1（予備。OpenAIは2027年2月26日に提供終了予定）</option>
+      </select>
+      <div class="form-hint">gpt-transcribe が使えないと返された場合は自動で whisper-1 に切り替えます</div>
     </div>
     <div class="form-group" id="anthropicKeyGroup" style="display:none;">
       <label>Anthropic API Key</label>
       <input type="password" id="sAnthropicKey" placeholder="sk-ant-...">
+      <label style="margin-top:8px">Claude モデル</label>
+      <select id="sClaudeModel" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:4px;">
+        <option value="claude-opus-5-5">Claude Opus 5.5（推奨・精度重視）</option>
+        <option value="claude-sonnet-5-5">Claude Sonnet 5.5（費用を抑える）</option>
+      </select>
     </div>
     <div class="form-group">
       <label>院内マスタデータ（診療項目・会計項目）</label>
@@ -681,8 +723,8 @@
     </div>
     <div class="form-group">
       <label>カスタム用語辞書（1行1語）</label>
-      <textarea id="sCustomDict" placeholder="アポキル&#13;&#10;リブレラ&#13;&#10;ソレンシア"></textarea>
-      <div class="form-hint">院内独自の薬品名・フード名・略語を入力すると認識精度が上がります</div>
+      <textarea id="sCustomDict" placeholder="アポキル&#13;&#10;リブレラ&#13;&#10;ソレンシア&#13;&#10;ハロペ→ハロペリドール"></textarea>
+      <div class="form-hint">院内独自の薬品名・フード名・略語を1行1語で入力すると認識精度が上がります。「誤→正」の形で書くと、その誤変換を自動で直します（例: 僧帽便→僧帽弁）。# で始まる行はメモとして無視します</div>
     </div>
     <div class="modal-footer">
       <button class="btn-modal cancel" data-close="settings">閉じる</button>
@@ -731,6 +773,13 @@
 <!-- Toast -->
 <div id="toast"></div>
 
+<script src="src/terms.js"></script>
+<script src="src/templates.js"></script>
+<script src="src/correct.js"></script>
+<script src="src/extract.js"></script>
+<script src="src/render.js"></script>
+<script src="src/stt.js"></script>
+<script src="src/pipeline.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

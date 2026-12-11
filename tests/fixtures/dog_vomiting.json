@@ -1,0 +1,49 @@
+{
+  "_note": "架空の診察例（実在の患者・飼い主の情報は含まない）",
+  "templateId": "soap",
+  "patientInfo": "架空ポチ 犬 ミニチュアダックス 8歳 去勢済オス",
+  "chunks": [
+    { "start": 0,  "end": 14, "text": "こんにちは、今日はどうされました。昨日から2回吐いてしまって、ご飯もあんまり食べないんです。" },
+    { "start": 14, "end": 31, "text": "今朝も黄色い液を応答しました。元気はいつも通りです。うんちは普通でした。" },
+    { "start": 31, "end": 52, "text": "体重は12.4キロですね。体温38.9度。お腹を触ると少し痛がりますね。心臓は僧帽便の雑音なしです。" },
+    { "start": 52, "end": 63, "text": "今日は雨がすごいですね。駐車場混んでました？" },
+    { "start": 63, "end": 70, "text": "混合ワクチン、狂犬病、レプトスピラ、抗体価検査。" },
+    { "start": 70, "end": 96, "text": "血液検査でリパーゼが高めなので、鼻炎の可能性があります。今日は皮下輸液とセレニアの注射をしておきます。" },
+    { "start": 96, "end": 118, "text": "お家では消化器サポートを少量ずつあげてください。3日後にもう一度見せてください。" }
+  ],
+  "mockLLM": {
+    "segments": [
+      { "id": "s0001", "speaker": "MIXED", "offtopic": false },
+      { "id": "s0002", "speaker": "OWNER", "offtopic": false },
+      { "id": "s0003", "speaker": "VET", "offtopic": false },
+      { "id": "s0004", "speaker": "STAFF", "offtopic": true },
+      { "id": "s0006", "speaker": "VET", "offtopic": false },
+      { "id": "s0007", "speaker": "VET", "offtopic": false }
+    ],
+    "corrections": [
+      { "segment_id": "s0002", "from": "応答", "to": "嘔吐", "reason": "吐く話題" },
+      { "segment_id": "s0006", "from": "鼻炎", "to": "膵炎", "reason": "リパーゼ・嘔吐の話題" },
+      { "segment_id": "s0006", "from": "存在しない語", "to": "何か", "reason": "検証で弾かれるべき例" }
+    ],
+    "items": [
+      { "field": "chief_complaint", "text": "昨日からの嘔吐（2回）、食欲低下", "segment_ids": ["s0001"], "confidence": "high", "note": "" },
+      { "field": "history", "text": "今朝も黄色い液を嘔吐", "segment_ids": ["s0002"], "confidence": "high", "note": "" },
+      { "field": "appetite", "text": "低下", "segment_ids": ["s0001"], "confidence": "high", "note": "" },
+      { "field": "energy", "text": "いつも通り", "segment_ids": ["s0002"], "confidence": "high", "note": "" },
+      { "field": "defecation", "text": "普通", "segment_ids": ["s0002"], "confidence": "high", "note": "" },
+      { "field": "vomiting", "text": "あり（昨日から3回）", "segment_ids": ["s0001", "s0002"], "confidence": "low", "note": "回数が2回か3回か会話から確定できない" },
+      { "field": "bw", "text": "12.4 kg", "segment_ids": ["s0003"], "confidence": "high", "note": "" },
+      { "field": "temp", "text": "38.9℃", "segment_ids": ["s0003"], "confidence": "high", "note": "" },
+      { "field": "exam", "text": "腹部触診で軽度の疼痛", "segment_ids": ["s0003"], "confidence": "high", "note": "" },
+      { "field": "exam", "text": "僧帽弁領域の心雑音なし", "segment_ids": ["s0003"], "confidence": "high", "note": "" },
+      { "field": "tests", "text": "血液検査: リパーゼ高値", "segment_ids": ["s0006"], "confidence": "high", "note": "" },
+      { "field": "assessment", "text": "膵炎疑い", "segment_ids": ["s0006"], "confidence": "low", "note": "鼻炎→膵炎の訂正に依存" },
+      { "field": "plan", "text": "消化器サポートを少量ずつ給与", "segment_ids": ["s0007"], "confidence": "high", "note": "" },
+      { "field": "next_visit", "text": "3日後に再診", "segment_ids": ["s0007"], "confidence": "high", "note": "" },
+      { "field": "treatment", "text": "皮下輸液", "segment_ids": ["s0006"], "confidence": "high", "note": "" },
+      { "field": "treatment", "text": "セレニア注射", "segment_ids": ["s0006"], "confidence": "high", "note": "" },
+      { "field": "dental", "text": "このテンプレートでは使えない欄", "segment_ids": ["s0003"], "confidence": "high", "note": "" },
+      { "field": "history", "text": "雨で駐車場が混んでいた", "segment_ids": ["s0004"], "confidence": "high", "note": "" }
+    ]
+  }
+}

@@ -1,7 +1,7 @@
 'use strict';
 
 // ============================================================
-//  Vets SOAP Scribe — カルテ文章作成ツール（v3: データ非保存）
+//  Vets SOAP Scribe — カルテ文章作成ツール（v4: データ非保存）
 //
 //  設計方針:
 //  - 患者データ・診察記録・音声はアプリに一切保存しない。
@@ -23,6 +23,8 @@ var Settings = {
     document.getElementById('sLlmProvider').value = provider;
     document.getElementById('sAnthropicKey').value = this.get('anthropic_key');
     document.getElementById('anthropicKeyGroup').style.display = provider === 'claude' ? 'block' : 'none';
+    document.getElementById('sSttModel').value = this.get('stt_model') || 'gpt-transcribe';
+    document.getElementById('sClaudeModel').value = this.get('claude_model') || 'claude-opus-5-5';
   },
   save: function () {
     this.set('api_key',       document.getElementById('sApiKey').value.trim());
@@ -30,6 +32,8 @@ var Settings = {
     this.set('custom_dict',   document.getElementById('sCustomDict').value.trim());
     this.set('llm_provider',  document.getElementById('sLlmProvider').value);
     this.set('anthropic_key', document.getElementById('sAnthropicKey').value.trim());
+    this.set('stt_model',     document.getElementById('sSttModel').value);
+    this.set('claude_model',  document.getElementById('sClaudeModel').value);
   }
 };
 
@@ -57,7 +61,10 @@ function cancelCurrentRequest() {
 
 // ─── State ───────────────────────────────────────────────────
 var State = {
-  audioSegments: [],   // Blob[]
+  audioSegments: [],   // [{ blob, start, end, peak, take }]（区間ごと、start/endは秒）
+  take: 1,             // 何回目の録音か（追記録音で増える）
+  chunkStartMs: 0,     // 録音中の区間の開始時刻（録音時計）
+  appendTo: null,      // 追記録音の対象カルテid
   mediaStream: null,
   mediaRecorder: null,
   timerInterval: null,
@@ -66,7 +73,6 @@ var State = {
   currentKarteId: null,    // 結果パネルに表示中のカルテ（Session内のid）
   maxAudioLevel: 0,        // 録音セッション全体でのピーク音量（0〜1）
   levelMeterActive: false, // レベルメーターが正常に動作したか
-  segmentPeaks: [],        // セグメントごとのピーク音量（audioSegmentsと対応）
   currentChunkPeak: 0,     // 録音中セグメントのピーク音量
 
   resetRec: function () {
@@ -78,8 +84,8 @@ var State = {
     this.recState = 'idle';
     this.maxAudioLevel = 0;
     this.levelMeterActive = false;
-    this.segmentPeaks = [];
     this.currentChunkPeak = 0;
+    this.chunkStartMs = 0;
   }
 };
 
@@ -243,7 +249,8 @@ var SOAP = {
       content.split('\n').forEach(function (line) {
         line = line.trim();
         if (!line) return;
-        if (/^BW:/.test(line)) { lines.push(line); return; }
+        // バイタル行（BW:/T:/P:/CM:/R: で始まる行）は ■ を付けずにそのまま
+        if (/^(BW|T|P|CM|R):/.test(line)) { lines.push(line); return; }
         line = line.replace(/^[・▪]\s*/, '');
         if (line) lines.push('■ ' + line);
       });
@@ -510,40 +517,58 @@ var Mic = {
 
 
 // ─── Recording ───────────────────────────────────────────────
-var CHUNK_INTERVAL_MS = 5 * 60 * 1000; // 5分ごとにチャンク分割
+// v4: 無音のところで区切って小さな区間（チャンク）にする。
+// - 区間ごとに文字起こしするので、区間の開始時刻を会話ログに出せる（時刻から音声を聞き直せる）
+// - 話の途中で切れにくい（無音を待って区切る）。ただし最長 CHUNK_MAX_MS で強制的に区切る
+// - 録音時計は一時停止中を数えない
+var CHUNK_MIN_MS = 8000;               // これより短い区間では区切らない
+var CHUNK_MAX_MS = 60000;              // 無音が来なくてもこの長さで区切る
+var CHUNK_SPLIT_SILENCE_MS = 800;      // この長さの無音が続いたら区切る
 var SILENCE_PEAK_THRESHOLD = 0.02;     // これ未満のピークは無音とみなす（フルスケール比）
 var SILENCE_WARN_MS = 8000;            // 連続無音がこの時間を超えたら録音中に警告表示
 
 var Recording = {
-  _chunkTimer: null,
   _levelTimer: null,
   _audioCtx: null,
   _analyser: null,
   _silentMs: 0,
+  _runStartedAt: 0,     // 現在の録音（再開以降）が始まった時刻 performance.now()
+  _clockBaseMs: 0,      // 一時停止までに録音した長さ
 
-  start: function (stream) {
+  // 録音時計（一時停止中は進まない）
+  clockMs: function () {
+    if (this._runStartedAt) {
+      return this._clockBaseMs + (performance.now() - this._runStartedAt);
+    }
+    return this._clockBaseMs;
+  },
+
+  start: function (stream, take) {
     State.audioSegments = [];
     State.mediaStream   = stream;
     State.timerSeconds  = 0;
     State.maxAudioLevel = 0;
     State.levelMeterActive = false;
-    State.segmentPeaks = [];
     State.currentChunkPeak = 0;
+    State.take = take || 1;
+    this._clockBaseMs = 0;
+    this._runStartedAt = performance.now();
     this._startRecorder(stream);
     this._startTimer();
-    this._startChunkTimer(stream);
     this._startLevelMeter(stream);
   },
 
   // マイク入力レベルの監視:
   // - 録音中にレベルバーと使用マイク名を表示
   // - 連続無音が続いたら警告（マイク選択ミス・OS権限の問題を録音中に気付けるように）
+  // - 無音のところで区間を区切る
   // - セッション全体のピークを State.maxAudioLevel に記録し、停止時の無音ガードに使う
   _startLevelMeter: function (stream) {
     this._stopLevelMeter();
     var micEl = document.getElementById('recMicName');
     var track = stream.getAudioTracks && stream.getAudioTracks()[0];
     if (micEl) micEl.textContent = track ? '🎙 ' + (track.label || '不明なマイク') : '';
+    var self = this;
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
       this._audioCtx = new AC();
@@ -552,15 +577,16 @@ var Recording = {
       this._analyser.fftSize = 1024;
       src.connect(this._analyser);
     } catch (e) {
+      // レベルメーターが使えない場合は無音で区切れないので、一定時間ごとに区切る
       console.warn('[VSS] レベルメーター初期化失敗:', e);
       this._audioCtx = null;
       this._analyser = null;
+      this._levelTimer = setInterval(function () { self._maybeSplit(false); }, 1000);
       return;
     }
     State.levelMeterActive = true;
     this._silentMs = 0;
     var data = new Uint8Array(this._analyser.fftSize);
-    var self = this;
     this._levelTimer = setInterval(function () {
       if (!self._analyser) return;
       self._analyser.getByteTimeDomainData(data);
@@ -573,10 +599,32 @@ var Recording = {
       if (peak > State.currentChunkPeak) State.currentChunkPeak = peak;
       var bar = document.getElementById('recLevelBar');
       if (bar) bar.style.width = Math.min(100, Math.round(peak * 140)) + '%';
-      self._silentMs = (peak < SILENCE_PEAK_THRESHOLD) ? self._silentMs + 200 : 0;
+      self._silentMs = (peak < SILENCE_PEAK_THRESHOLD) ? self._silentMs + 100 : 0;
       var warn = document.getElementById('recSilenceWarn');
       if (warn) warn.classList.toggle('active', self._silentMs >= SILENCE_WARN_MS);
-    }, 200);
+      self._maybeSplit(self._silentMs >= CHUNK_SPLIT_SILENCE_MS);
+    }, 100);
+  },
+
+  // 区間の長さと無音の状態を見て、区切るかどうか決める
+  _maybeSplit: function (inSilence) {
+    var mr = State.mediaRecorder;
+    if (!mr || mr.state !== 'recording' || State.recState !== 'recording') return;
+    var len = this.clockMs() - State.chunkStartMs;
+    if ((inSilence && len >= CHUNK_MIN_MS) || len >= CHUNK_MAX_MS) this._split();
+  },
+
+  _split: function () {
+    var self = this;
+    var mr = State.mediaRecorder;
+    var stream = State.mediaStream;
+    if (!mr || mr.state !== 'recording' || !stream) return;
+    var origOnStop = mr.onstop;
+    mr.onstop = function () {
+      if (origOnStop) origOnStop();
+      if (State.recState === 'recording') self._startRecorder(stream);
+    };
+    mr.stop();
   },
 
   _stopLevelMeter: function () {
@@ -592,76 +640,63 @@ var Recording = {
   },
 
   _startRecorder: function (stream) {
+    var self = this;
     var chunks = [];
-    var mr = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+    var mime = (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/webm;codecs=opus'))
+      ? 'audio/webm;codecs=opus' : 'audio/webm';
+    var mr = new MediaRecorder(stream, { mimeType: mime });
+    var startMs = this.clockMs();
+    State.chunkStartMs = startMs;
     mr.ondataavailable = function (e) { if (e.data.size > 0) chunks.push(e.data); };
     mr.onstop = function () {
       var blob = new Blob(chunks, { type: 'audio/webm' });
-      State.audioSegments.push(blob);
-      // このセグメント録音中のピーク音量を記録（無音セグメントの除外判定に使う）
-      State.segmentPeaks.push(State.currentChunkPeak);
+      var endMs = self.clockMs();
+      State.audioSegments.push({
+        blob: blob,
+        start: startMs / 1000,
+        end: Math.max(endMs, startMs + 100) / 1000,
+        peak: State.levelMeterActive ? State.currentChunkPeak : 1,
+        take: State.take || 1
+      });
       State.currentChunkPeak = 0;
     };
     mr.start(1000);
     State.mediaRecorder = mr;
   },
 
-  // 5分ごとにレコーダーを停止→再開してチャンク分割
-  _startChunkTimer: function (stream) {
-    this._stopChunkTimer();
-    var self = this;
-    this._chunkTimer = setInterval(function () {
-      if (State.mediaRecorder && State.mediaRecorder.state === 'recording') {
-        // 現在のレコーダーを停止（onstopでaudioSegmentsに保存される）
-        var origOnStop = State.mediaRecorder.onstop;
-        State.mediaRecorder.onstop = function () {
-          if (origOnStop) origOnStop();
-          // すぐに新しいレコーダーを開始
-          self._startRecorder(stream);
-          console.log('[VSS] チャンク分割: セグメント数=' + State.audioSegments.length);
-        };
-        State.mediaRecorder.stop();
-      }
-    }, CHUNK_INTERVAL_MS);
-  },
-
-  _stopChunkTimer: function () {
-    if (this._chunkTimer) {
-      clearInterval(this._chunkTimer);
-      this._chunkTimer = null;
-    }
-  },
-
   pause: function () {
-    this._stopChunkTimer();
     this._stopLevelMeter();
     if (State.mediaRecorder && State.mediaRecorder.state === 'recording') {
       State.mediaRecorder.stop();
     }
+    this._clockBaseMs = this.clockMs();
+    this._runStartedAt = 0;
     clearInterval(State.timerInterval);
     State.timerInterval = null;
   },
 
   resume: function () {
     if (State.mediaStream) {
+      this._runStartedAt = performance.now();
       this._startRecorder(State.mediaStream);
       this._startTimer();
-      this._startChunkTimer(State.mediaStream);
       this._startLevelMeter(State.mediaStream);
     }
   },
 
+  // 戻り値: 区間の配列 [{ blob, start, end, peak, take }]（start/end は秒、録音時計基準）
   stop: function () {
     var self = this;
     return new Promise(function (resolve) {
-      self._stopChunkTimer();
       self._stopLevelMeter();
       clearInterval(State.timerInterval);
       State.timerInterval = null;
+      // 時計を止めてから最後の区間を閉じる（最後の区間の終了時刻を正しくするため）
+      self._clockBaseMs = self.clockMs();
+      self._runStartedAt = 0;
 
       function finalize() {
         setTimeout(function () {
-          // セグメント配列をそのまま返す（並列Whisper用）
           var segments = State.audioSegments.slice();
           if (State.mediaStream) {
             State.mediaStream.getTracks().forEach(function (t) { t.stop(); });
@@ -671,7 +706,6 @@ var Recording = {
       }
 
       if (State.mediaRecorder && State.mediaRecorder.state === 'recording') {
-        // 元の onstop（チャンクをaudioSegmentsに保存）を先に実行してから finalize
         var origOnStop = State.mediaRecorder.onstop;
         State.mediaRecorder.onstop = function () {
           if (origOnStop) origOnStop();
@@ -679,16 +713,15 @@ var Recording = {
         };
         State.mediaRecorder.stop();
       } else {
-        // 一時停止中 or inactive → セグメントは既に保存済み
         finalize();
       }
     });
   },
 
   _startTimer: function () {
-    var start = Date.now() - (State.timerSeconds * 1000);
+    var self = this;
     State.timerInterval = setInterval(function () {
-      State.timerSeconds = Math.floor((Date.now() - start) / 1000);
+      State.timerSeconds = Math.floor(self.clockMs() / 1000);
       var m = Math.floor(State.timerSeconds / 60);
       var s = State.timerSeconds % 60;
       var el = document.getElementById('recTimer');
@@ -699,332 +732,125 @@ var Recording = {
 
 
 // ─── LLM統一呼び出し ─────────────────────────────────────────
-async function callLLM(systemPrompt, userContent) {
-  var provider = Settings.get('llm_provider') || 'openai';
-  if (provider === 'claude') {
-    var anthropicKey = Settings.get('anthropic_key');
-    if (!anthropicKey) throw new Error('Anthropic APIキーが設定されていません');
+var CLAUDE_MODELS = { 'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5' };
+function claudeModel() {
+  var m = Settings.get('claude_model');
+  return CLAUDE_MODELS[m] ? m : 'claude-opus-5-5';
+}
+
+// Anthropic Messages API をブラウザから直接呼ぶ。
+// - 安全上の理由で断られた場合に別モデルで答え直す server-side fallback を付ける。
+//   この機能が使えないと返された場合だけ、付けずに送り直す。
+async function callAnthropic(body, timeoutMs) {
+  var key = Settings.get('anthropic_key');
+  if (!key) throw new Error('Anthropic APIキーが設定されていません');
+  async function send(withFallback) {
+    var headers = {
+      'Content-Type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2026-10-21',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    };
+    var b = Object.assign({}, body);
+    if (withFallback) {
+      headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+      b.fallbacks = 'default';
+    }
     var res;
     try {
       res = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': anthropicKey,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true'
-        },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-6',
-          max_tokens: 8192,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: userContent }]
-        })
-      }, 120000);
+        method: 'POST', headers: headers, body: JSON.stringify(b)
+      }, timeoutMs || 180000);
     } catch (e) {
       if (e.name === 'AbortError') throw new Error('Claude: リクエストがタイムアウトまたはキャンセルされました。');
       throw e;
     }
-    var data = await res.json();
-    if (data.error) throw new Error('Claude: ' + (data.error.message || JSON.stringify(data.error)));
-    // content配列からテキストブロックを探す（textが無いブロックが先頭に来ることがある）
-    var textBlock = (data.content || []).filter(function (b) { return b && typeof b.text === 'string'; })[0];
-    if (!textBlock) throw new Error('Claude からの応答が不正です');
-    return textBlock.text.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
-  } else {
-    var apiKey = Settings.get('api_key');
-    if (!apiKey) throw new Error('OpenAI APIキーが設定されていません');
-    var res2;
-    try {
-      res2 = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify({
-          model: 'gpt-4.1-mini',
-          messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]
-        })
-      }, 120000);
-    } catch (e) {
-      if (e.name === 'AbortError') throw new Error('GPT: リクエストがタイムアウトまたはキャンセルされました。');
-      throw e;
-    }
-    var data2 = await res2.json();
-    if (data2.error) throw new Error('GPT: ' + (data2.error.message || JSON.stringify(data2.error)));
-    if (!data2.choices || !data2.choices[0]) throw new Error('GPTからの応答が不正です');
-    return coerceToText(data2.choices[0].message.content).trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');
+    var data = await res.json().catch(function () { return {}; });
+    return { ok: res.ok, status: res.status, data: data };
   }
+  var r = await send(true);
+  if (!r.ok && r.data && r.data.error && /fallback|anthropic-beta|beta/i.test(r.data.error.message || '')) {
+    console.warn('[VSS] fallbacks 指定なしで再送:', r.data.error.message);
+    r = await send(false);
+  }
+  var data = r.data || {};
+  if (!r.ok || data.error) throw new Error('Claude: ' + ((data.error && data.error.message) || ('HTTP ' + r.status)));
+  if (data.stop_reason === 'refusal') throw new Error('Claude: 安全上の判定で応答が得られませんでした。もう一度お試しいただくか、設定でOpenAIに切り替えてください。');
+  if (data.stop_reason === 'max_tokens') throw new Error('Claude: 出力が長すぎて途中で切れました。録音を分けて作成してください。');
+  var text = (data.content || []).filter(function (b) { return b && b.type === 'text' && typeof b.text === 'string'; })
+    .map(function (b) { return b.text; }).join('');
+  if (!text) throw new Error('Claude からの応答が不正です');
+  return text;
+}
+
+async function callOpenAIChat(body) {
+  var apiKey = Settings.get('api_key');
+  if (!apiKey) throw new Error('OpenAI APIキーが設定されていません');
+  var res;
+  try {
+    res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+      body: JSON.stringify(body)
+    }, 180000);
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('GPT: リクエストがタイムアウトまたはキャンセルされました。');
+    throw e;
+  }
+  var data = await res.json().catch(function () { return {}; });
+  if (data.error) throw new Error('GPT: ' + (data.error.message || JSON.stringify(data.error)));
+  if (!data.choices || !data.choices[0]) throw new Error('GPTからの応答が不正です');
+  var msg = data.choices[0].message || {};
+  if (msg.refusal) throw new Error('GPT: 応答を拒否されました（' + msg.refusal + '）');
+  return coerceToText(msg.content).trim();
+}
+
+function stripFence(t) { return String(t || '').trim().replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, ''); }
+
+// 自由形式のテキスト応答（ご家族向け要約・AIチェックなど従来機能用）
+async function callLLM(systemPrompt, userContent) {
+  var provider = Settings.get('llm_provider') || 'openai';
+  if (provider === 'claude') {
+    return stripFence(await callAnthropic({
+      model: claudeModel(),
+      max_tokens: 16000,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userContent }]
+    }));
+  }
+  return stripFence(await callOpenAIChat({
+    model: 'gpt-4.1-mini',
+    messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]
+  }));
+}
+
+// JSONスキーマに沿った応答を強制して受け取る（v4のカルテ抽出用）
+async function callLLMJson(systemPrompt, userContent, schema) {
+  var provider = Settings.get('llm_provider') || 'openai';
+  var text;
+  if (provider === 'claude') {
+    text = await callAnthropic({
+      model: claudeModel(),
+      max_tokens: 16000,
+      system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: userContent }],
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema: schema } }
+    });
+  } else {
+    text = await callOpenAIChat({
+      model: 'gpt-4.1-mini',
+      messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }],
+      response_format: { type: 'json_schema', json_schema: { name: 'karte_extraction', strict: true, schema: schema } }
+    });
+  }
+  try { return JSON.parse(stripFence(text)); }
+  catch (e) { throw new Error('AIの応答をJSONとして読めませんでした: ' + e.message); }
 }
 
 // ─── AI ──────────────────────────────────────────────────────
+// v4 では文字起こし・カルテ抽出は src/stt.js, src/pipeline.js が担当。
+// ここには従来のAIチェックとご家族向け要約だけを残す。
 var AI = {
-  // Whisperに渡す用語ヒント。
-  // 注意: Whisperは無音・小音量の音声に対してこのプロンプトをほぼそのまま
-  // 出力する「プロンプトエコー」を起こすことがある（例: 会話と無関係に
-  // 「コアワクチン、ノンコアワクチン、レプトスピラ…」が文字起こしに混入する）。
-  // そのため用語はここで一元管理し、stripPromptEcho() で混入を検出・除去する。
-  WHISPER_HINT_TERMS: {
-    '薬': ['アポキル','リブレラ','ソレンシア','シンパリカ','ネクスガード','セレニア','プレドニゾロン','ピモベンダン','フォルテコール','フロセミド','アモキシシリン','セファレキシン','ガバペンチン'],
-    '病名': ['歯肉炎','歯周病','口内炎','膵炎','鼻炎','外耳炎','膀胱炎','気管虚脱','僧帽弁閉鎖不全症','膝蓋骨脱臼','椎間板ヘルニア','慢性腎臓病','アトピー性皮膚炎','肥満細胞腫','糖尿病'],
-    'ワクチン': ['コアワクチン','ノンコアワクチン','レプトスピラ','抗体価検査','混合ワクチン','狂犬病'],
-    '処置': ['スケーリング','歯石除去','抜歯','皮下輸液','細胞診','スクレーピング','フィラリア検査','麻酔','鎮静'],
-    'フード': ['ロイヤルカナン','ヒルズ','消化器サポート','腎臓サポート']
-  },
-
-  _customTermList: function (customDict) {
-    return customDict
-      ? customDict.split(/\n/).map(function (t) { return t.trim(); }).filter(Boolean)
-      : [];
-  },
-
-  _allHintTerms: function (customDict) {
-    var terms = [];
-    Object.keys(AI.WHISPER_HINT_TERMS).forEach(function (k) {
-      terms = terms.concat(AI.WHISPER_HINT_TERMS[k]);
-    });
-    return terms.concat(AI._customTermList(customDict));
-  },
-
-  // プロンプトエコー対策: 辞書用語の羅列だけでできた文（会話の文脈がない、
-  // 用語＋句読点がほとんどを占める文）を検出して除去する。
-  // 実際の会話で用語が使われた文は文脈語が混ざるため除去されない。
-  stripPromptEcho: function (text, customDict) {
-    if (!text || typeof text !== 'string') return { text: text || '', removedCount: 0 };
-    var terms = AI._allHintTerms(customDict).filter(function (t) { return t.length >= 2; });
-    var removedCount = 0;
-    var cleanedLines = text.split('\n').map(function (line) {
-      var sentences = line.split(/(?<=[。．！!？?])/);
-      var kept = sentences.filter(function (sentence) {
-        var content = sentence.replace(/[\s。．、，,.！!？?：:・「」『』()（）]/g, '');
-        if (content.length < 6) return true;
-        var matchedChars = 0, distinct = 0;
-        terms.forEach(function (t) {
-          var idx = 0, found = false;
-          while ((idx = sentence.indexOf(t, idx)) !== -1) { matchedChars += t.length; idx += t.length; found = true; }
-          if (found) distinct++;
-        });
-        // 2種類以上の辞書用語が登場し、文の6割以上が用語で占められていたらエコーと判断
-        if (distinct >= 2 && matchedChars / content.length >= 0.6) { removedCount++; return false; }
-        return true;
-      });
-      return kept.join('');
-    });
-    return {
-      text: cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
-      removedCount: removedCount
-    };
-  },
-
-  // Step 1: Whisper
-  transcribe: async function (audioBlob, apiKey, customDict) {
-    var customTerms = AI._customTermList(customDict).join('、');
-    var self = this;
-    var prompt = '獣医師の診察会話です。'
-      + Object.keys(this.WHISPER_HINT_TERMS).map(function (k) {
-          return k + '：' + self.WHISPER_HINT_TERMS[k].join('、') + '。';
-        }).join('')
-      + (customTerms ? '院内：' + customTerms + '。' : '');
-    var fd = new FormData();
-    fd.append('file', audioBlob, 'audio.webm');
-    fd.append('model', 'whisper-1');
-    fd.append('language', 'ja');
-    fd.append('temperature', '0');
-    fd.append('prompt', prompt.substring(0, 500));
-    var res;
-    try {
-      res = await fetchWithTimeout('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + apiKey },
-        body: fd
-      }, 120000);
-    } catch (e) {
-      if (e.name === 'AbortError') throw new Error('Whisper: リクエストがタイムアウトまたはキャンセルされました。音声が大きすぎるか、ネットワークを確認してください。');
-      throw e;
-    }
-    var data = await res.json();
-    if (data.error) throw new Error('Whisper: ' + (data.error.message || JSON.stringify(data.error)));
-    if (!data.text) throw new Error('音声の文字起こしが空でした。録音内容を確認してください。');
-    return data.text;
-  },
-
-  // Step 1.5: 並列Whisper文字起こし（複数セグメント対応）
-  transcribeParallel: async function (audioSegments, apiKey, customDict, onProgress) {
-    if (!audioSegments || audioSegments.length === 0) {
-      throw new Error('音声セグメントがありません。');
-    }
-    // 単一セグメントの場合はそのまま処理
-    if (audioSegments.length === 1) {
-      if (onProgress) onProgress(1, 1);
-      return await AI.transcribe(audioSegments[0], apiKey, customDict);
-    }
-    // 複数セグメントを並列でWhisperに送信
-    var completed = 0;
-    var total = audioSegments.length;
-    var promises = audioSegments.map(function (seg, idx) {
-      return AI.transcribe(seg, apiKey, customDict).then(function (text) {
-        completed++;
-        if (onProgress) onProgress(completed, total);
-        return { idx: idx, text: text };
-      });
-    });
-    var results = await Promise.all(promises);
-    // インデックス順にソートして結合
-    results.sort(function (a, b) { return a.idx - b.idx; });
-    return results.map(function (r) { return r.text; }).join('\n');
-  },
-
-  // ハルシネーションの繰り返しを圧縮
-  // 無音・小音量の音声に対して Whisper が「検査・検査・検査…」のように
-  // 同一フレーズを延々と出力することがある（句読点なしのため detectHallucination では拾えない）。
-  // 1〜30文字のフレーズが5回以上連続していたら1回に圧縮する。
-  collapseRepeats: function (text) {
-    if (!text) return text;
-    return text.replace(/([\s\S]{1,30}?)\1{4,}/g, '$1');
-  },
-
-  // ハルシネーション検出（繰り返しフレーズ検出）
-  detectHallucination: function (text) {
-    var sentences = text.split(/[。．.！!？?\n]+/).filter(function (s) { return s.trim().length > 5; });
-    var warnings = [];
-    var repeatCount = 1;
-    for (var i = 1; i < sentences.length; i++) {
-      if (sentences[i].trim() === sentences[i - 1].trim()) {
-        repeatCount++;
-        if (repeatCount >= 3) {
-          warnings.push('Whisperハルシネーション検出: 「' + sentences[i].trim().substring(0, 20) + '...」が' + repeatCount + '回繰り返されています');
-          break;
-        }
-      } else {
-        repeatCount = 1;
-      }
-    }
-    return warnings;
-  },
-
-  // Step 2: SOAP generation（テキスト補正も統合）
-  // patientInfo: 「患者情報」欄に貼り付けられたフリーテキスト（保存されない）
-  generateSOAP: async function (fullText, patientInfo, mode) {
-    var specialtyExtra = SOAP.detectSpecialty((patientInfo || '') + '\n' + fullText, '');
-    var patientContext = patientInfo
-      ? '【対象患者】' + patientInfo + '\n'
-        + '（この患者情報の氏名・動物名・IDの表記を正とし、会話中の名前はこの表記で記載すること）\n\n'
-      : '';
-
-    // テキスト補正指示（SOAP生成に統合）
-    var correctionRules = '# 音声認識テキストの補正ルール（必ず適用すること）\n'
-      + '入力テキストはWhisper音声認識の生出力です。以下を必ず補正してからカルテ化すること。\n'
-      + '- フィラー（えー、あのー、えっと等）は無視すること\n'
-      + '- 「ご視聴ありがとうございました」等の配信・動画由来のフレーズは音声認識のノイズなので削除すること\n'
-      + '- 会話の流れと無関係に、薬剤名・ワクチン名・検査名・病名などの専門用語が「、」区切りで羅列されている箇所（例:「コアワクチン、ノンコアワクチン、レプトスピラ、フィラリア検査」）は、音声認識システムの用語辞書が誤って混入したノイズである。カルテに一切記載せず完全に無視すること。実際の会話文の中で言及された用語のみ記載してよい\n'
-      + '- 前後の文脈と無関係に唐突に出現する単語やフレーズは誤認識の可能性が高い。文脈に合う語に置換するか削除すること\n'
-      + '- 獣医療用語の誤変換を正しい用語に修正して記載すること：\n'
-      + '  べん/便 → 弁（心臓の話題）、僧帽便→僧帽弁、三尖便→三尖弁\n'
-      + '  人体/仁帯 → 靭帯（関節の話題）、前十字人体→前十字靭帯\n'
-      + '  反応性化形成 → 反応性過形成\n'
-      + '  検治/点鼻検治 → 点鼻（鼻に薬を入れる話題）\n'
-      + '  ウェブライザー/エレモライザー → ネブライザー\n'
-      + '  毛虫腑/毛中部/盲腸分 → 盲腸便（ウサギの話題）\n'
-      + '  類幹/涙幹/流感 → 涙管（目の話題）\n'
-      + '  肺炎 → 歯肉炎（歯・口腔の話題の場合）\n'
-      + '  鼻炎 → 膵炎（嘔吐・消化器の話題の場合）\n'
-      + '  胃石 → 歯石（スケーリング・歯科の話題の場合）\n'
-      + '  肺水腫 → 肺水腫のまま（心臓の話題）/ 廃用症候群と混同しない\n'
-      + '  虚勢 → 去勢、避任 → 避妊\n'
-      + '  真っすい/マッスイ/間瀬 → 麻酔\n'
-      + '  感想/幹層 → 肝臓、神蔵/人造 → 腎臓、非蔵 → 脾臓\n'
-      + '  暴行 → 膀胱、採決 → 採血、天敵 → 点滴\n'
-      + '  応答 → 嘔吐（吐く話題）、応弾/横断 → 黄疸（肝臓話題）\n'
-      + '  低酵素/定酵素/ていこうそ → 天疱瘡（皮膚・自己免疫の話題）\n'
-      + '  デモリューション/でもリューション → レボリューション（駆虫・予防薬）\n'
-      + '  クラミプラミン/クラミン → クロミプラミン（行動修正薬）\n'
-      + '- 数値（体重・体温・心拍数等）は正確に保持\n'
-      + '- 意味不明な固有名詞は音が近い獣医療用語に推測変換すること\n\n';
-
-    var basePrompt;
-    if (mode === 'soap') {
-      basePrompt = 'あなたは獣医師アシスタントです。音声認識された会話テキストからカルテを作成してください。\n'
-        + '出力はJSON形式 { "soap_text": "...", "full_log": "..." } で行ってください。\n'
-        + '- full_log: 入力テキストの内容を一切省略・要約せず、全文をそのまま収録すること。話者の発言を改行で区切り読みやすく整形するが、内容の削除や圧縮は絶対に行わないこと。\n\n'
-        + correctionRules
-        + '# 最重要ルール：会話に出ていない情報は絶対に書かない\n'
-        + '- 会話中に明示的に言及された事実のみ記載すること。\n'
-        + '- 推測・一般論・「正常」「問題なし」「なし言及」「言及なし」などの補完は禁止。\n'
-        + '- 「〜した」「〜を実施」と書く場合、会話中で実際にその行為が行われたことが明確に述べられている場合のみ記載すること。「〜が必要」「〜しないと」等の発言は将来の計画や一般論であり、実施した事実ではない。\n'
-        + '- 食欲/元気/排尿/排便/嘔吐 → 会話に出た項目のみ記入。言及がない項目は空欄のまま。\n'
-        + '- [O]の所見 → 実際に実施された検査結果・身体所見のみ。「〜が必要」等の会話中の発言を所見として記載しない。話にない否定所見を勝手に書かない。\n'
-        + '- [P]の計画 → 実際に提案・合意された内容のみ。「指導」「推奨」等の一般的助言を追加しない。\n'
-        + '- 意味が通らない文・文脈に無関係な記述は無視すること。無理に解釈してカルテに含めない。\n\n'
-        + '# カルテ作成ルール\n'
-        + '- テンプレート説明文は出力しない。実際の内容のみ記載。\n'
-        + '- 箇条書きの行頭に「・」や「▪」などの記号をつけないこと。改行で項目を区切ること。\n'
-        + '- 情報がない項目は一切出力しないこと。\n'
-        + '- [S]1行目は「主訴：〇〇」の形式で来院理由を端的に1行で書くこと。\n'
-        + '- [S]の「問診時」は簡潔な項目を改行区切りでまとめること。\n'
-        + '  長文の説明・会話の要約文・獣医師の説明内容は禁止。\n'
-        + '  ご家族からの情報のみ簡潔に。\n'
-        + '- [S]にはご家族の主訴・報告のみ記載。獣医師の所見・判断・説明は[O][A][P]に振り分けること。\n'
-        + '- 振り分けの原則（[S]に入れてはいけないもの）：\n'
-        + '  体重・体温・心拍数などの測定値 → 誰が口にした場合でも[S]ではなく[O]のバイタル行（BW: 等）に記載すること（例:「体重は約3.4kg」→ [O] BW: 3.4 kg）。\n'
-        + '  投薬・点滴・処置を「続ける/変更する/検討する/これまで通り」という今後の方針 → [S]ではなく[P]に記載すること（例:「吐き気止めの点滴はこれまで通り使用」→ [P]）。\n'
-        + '  実施済みの検査結果・診察所見 → [O]。診断・病態の評価 → [A]。\n'
-        + '  [S]に残してよいのは、ご家族が報告した症状・経過・自宅での様子・食事内容のみ。\n'
-        + '- [A]は診断名・鑑別診断・病態の評価のみ。治療方針や処置内容は[P]に書く。「何の病気か」だけを書き「何をするか」は書かない。\n'
-        + '- [P]は治療計画・処方・ご家族への指導・次回予定。[A]の診断に対して「何をするか」を書く。\n'
-        + '- [MEMO]の各項目は会話中で明確に言及された情報のみ記入。推測で埋めないこと。\n\n'
-        + patientContext
-        + '# 出力フォーマット（厳守）\n\n'
-        + '[S]\n主訴：〇〇\n問診時\n（簡潔な項目を改行区切りで列挙）\n\n食欲：　　元気：　　排尿：　　排便：　　嘔吐：\n\n'
-        + '[O]\nBW: ○○ kg　　T: ○○℃　　P: ○○ bpm CM /　　R: ○○ bpm\n\n'
-        + '[A]\n（診断名・病態評価のみ）\n\n[P]\n（治療計画・処方・指導・次回予定）\n\n[処置・処方・費用]\n\n[MEMO]\n受付：　　診察：　　検査：　　調剤：　　会計：　TEL: /　予約確定日: /'
-        + specialtyExtra;
-    } else {
-      basePrompt = 'あなたは獣医師アシスタントです。音声認識された受付での問診・ヒアリング内容を[S]にまとめてください。\n'
-        + '出力はJSON形式 { "soap_text": "...", "full_log": "..." } で行ってください。\n'
-        + '- full_log: 入力テキストの内容を一切省略・要約せず、全文をそのまま収録すること。\n\n'
-        + correctionRules
-        + '# 最重要ルール：会話に出ていない情報は絶対に書かない\n'
-        + '- 会話中に明示的に言及された事実のみ記載すること。\n'
-        + '- 推測・一般論・「正常」「問題なし」「なし言及」「言及なし」などの補完は禁止。\n'
-        + '- 食欲/元気/排尿/排便/嘔吐 → 会話に出た項目のみ記入。言及がない項目は空欄のまま。\n\n'
-        + '# カルテ作成ルール\n'
-        + '- 箇条書きの行頭に「・」や「▪」などの記号をつけないこと。改行で項目を区切ること。\n'
-        + '- [S]1行目は「主訴：〇〇」の形式で来院理由を書くこと。\n'
-        + '- [S]の「問診時」は簡潔な項目を改行区切りでまとめること。長文禁止。\n'
-        + '- [O][A][P][処置・処方・費用]: 見出しのみ出力し中身は完全に空欄。\n'
-        + '- 情報がない項目は一切出力しないこと。\n\n'
-        + patientContext
-        + '# 出力フォーマット（厳守）\n\n'
-        + '[S]\n主訴：〇〇\n問診時\n（簡潔な項目を改行区切りで列挙）\n\n食欲：　　元気：　　排尿：　　排便：　　嘔吐：\n\n'
-        + '[O]\n[A]\n[P]\n[処置・処方・費用]\n[MEMO]\n受付：　　TEL: /　予約確定日: /';
-    }
-
-    var result = await callLLM(basePrompt, fullText);
-    var aiJson;
-    // markdown code fence を除去（callLLMで除去済みだが二重チェック）
-    var cleaned = result.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
-    try {
-      aiJson = JSON.parse(cleaned);
-    } catch (e) {
-      // JSONパースに失敗した場合、レスポンスからJSONを抽出
-      var jsonMatch = cleaned.match(/\{[\s\S]*"soap_text"[\s\S]*\}/);
-      if (jsonMatch) {
-        try {
-          aiJson = JSON.parse(jsonMatch[0]);
-        } catch (e2) {
-          console.warn('[VSS] 抽出JSON解析失敗:', e2);
-          aiJson = { soap_text: cleaned, full_log: fullText };
-        }
-      } else {
-        // JSONが見つからない場合、レスポンス全体をSOAPテキストとして扱う
-        console.warn('[VSS] JSON抽出失敗、テキストをSOAPとして使用');
-        aiJson = { soap_text: cleaned, full_log: fullText };
-      }
-    }
-    return {
-      soap_text: SOAP.clean(coerceToText(aiJson.soap_text || aiJson.soap) || '生成エラー'),
-      full_log:  coerceToText(aiJson.full_log) || fullText
-    };
-  },
-
   // Step 3: カルテ校閲 — 誤変換・ミスの指摘
   // 会話ログ(音声認識の生出力)と生成カルテを突き合わせてチェックする
   reviewKarte: async function (fullLog, soapText, patientInfo) {
@@ -1239,7 +1065,12 @@ var Session = {
       mode: data.mode,
       date: new Date(),
       patientInfo: data.patientInfo || '',
-      copied: false
+      copied: false,
+      transcript: data.transcript || null,   // { segments, corrections }
+      extraction: data.extraction || null,
+      audio: data.audio || [],                // 区間ごとの音声（メモリ内のみ）
+      generatedSoap: data.generatedSoap || data.soap,
+      takes: data.takes || 1
     };
     this.kartes.unshift(karte);
 
@@ -1248,6 +1079,19 @@ var Session = {
     if (noVisits) noVisits.remove();
     list.insertAdjacentHTML('afterbegin', this._cardHtml(karte));
     return karte;
+  },
+
+  // 追記録音で作り直したカルテを差し替える
+  update: function (id, data) {
+    var k = this.get(id);
+    if (!k) return this.add(data);
+    ['soap','fullText','transcript','extraction','audio','generatedSoap','takes'].forEach(function (f) {
+      if (data[f] !== undefined) k[f] = data[f];
+    });
+    k.copied = false;
+    var card = document.querySelector('.visit-card[data-karte-id="' + k.id + '"]');
+    if (card) card.outerHTML = this._cardHtml(k);
+    return k;
   },
 
   get: function (id) {
@@ -1280,9 +1124,9 @@ var Session = {
     var days = ['日','月','火','水','木','金','土'];
     var timeStr = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
     var dateStr = (d.getMonth()+1) + '月' + d.getDate() + '日（' + days[d.getDay()] + '）' + timeStr;
-    var modeBadge = k.mode === 'interview'
-      ? '<span class="visit-mode-badge interview">🗣 受付</span>'
-      : '<span class="visit-mode-badge soap">🩺 診察</span>';
+    var tpl = (window.VSS && VSS.templates && VSS.templates.TEMPLATES[k.mode]) || null;
+    var modeBadge = '<span class="visit-mode-badge ' + (k.mode === 'interview' ? 'interview' : 'soap') + '">'
+      + esc(tpl ? tpl.label : k.mode) + (k.takes > 1 ? '（追記' + (k.takes - 1) + '）' : '') + '</span>';
     var preview = k.patientInfo
       || (k.soap.split('\n').find(function (l) { return /主訴：/.test(l); }) || '').replace(/主訴：/, '')
       || '';
@@ -1465,102 +1309,141 @@ var AICheck = {
 };
 
 
+// ─── 会話ログ（区間ごと・時刻から音声を再生）────────────────
+// 音声はメモリ内にだけ持ち、ウィンドウを閉じると消える（保存しない）。
+var Transcript = {
+  _url: null,
+
+  render: function (karte) {
+    var list = document.getElementById('transcriptList');
+    var corrEl = document.getElementById('transcriptCorrections');
+    if (!list) return;
+    if (!karte || !karte.transcript) { list.innerHTML = ''; if (corrEl) corrEl.innerHTML = ''; return; }
+    var esc = SOAP._escapeHtml.bind(SOAP);
+    var segs = karte.transcript.segments;
+    var speakers = {}, offtopic = {};
+    ((karte.extraction && karte.extraction.segments) || []).forEach(function (s) {
+      speakers[s.id] = s.speaker; offtopic[s.id] = s.offtopic;
+    });
+    var label = (VSS.render && VSS.render.SPEAKER_LABEL) || {};
+    var fmt = VSS.extract.fmtTime;
+    list.innerHTML = segs.map(function (s, i) {
+      if (!s.text) return '';
+      var hasAudio = karte.audio && karte.audio[i];
+      var changed = s.raw_text && s.raw_text !== s.text;
+      return '<div class="tr-seg' + (offtopic[s.id] ? ' offtopic' : '') + '">'
+        + '<button class="tr-time" data-idx="' + i + '"' + (hasAudio ? '' : ' disabled') + ' title="この区間の音声を再生">▶ ' + fmt(s.start) + '</button>'
+        + '<span class="tr-speaker">' + esc(label[speakers[s.id]] || '') + (offtopic[s.id] ? '［雑談］' : '') + '</span>'
+        + '<span class="tr-text"' + (changed ? ' title="訂正前: ' + esc(s.raw_text) + '"' : '') + '>' + esc(s.text) + (changed ? ' <span class="tr-fixed">訂正あり</span>' : '') + '</span>'
+        + '</div>';
+    }).join('');
+    var corr = karte.transcript.corrections || [];
+    if (corrEl) {
+      corrEl.innerHTML = corr.length
+        ? '<details><summary>自動訂正した語（' + corr.length + '件）</summary>' + corr.map(function (c) {
+            return '<div>' + esc(c.segment_id) + ': 「' + esc(c.from) + '」→「' + esc(c.to) + '」'
+              + (c.reason === 'dict' ? '（辞書）' : '（AI・文脈）') + '</div>';
+          }).join('') + '</details>'
+        : '';
+    }
+  },
+
+  play: function (karte, idx) {
+    var a = karte && karte.audio && karte.audio[idx];
+    if (!a) return;
+    var player = document.getElementById('transcriptPlayer');
+    if (this._url) URL.revokeObjectURL(this._url);
+    this._url = URL.createObjectURL(a.blob);
+    player.src = this._url;
+    player.play().catch(function (e) { UI.toast('再生できませんでした: ' + e.message, 'error'); });
+  }
+};
+
+function renderWarnings(r, extraWarnings) {
+  var esc = SOAP._escapeHtml.bind(SOAP);
+  var lines = [];
+  (extraWarnings || []).concat(r.warnings || []).forEach(function (w) { lines.push('⚠️ ' + esc(w)); });
+  (r.missing || []).forEach(function (m) { lines.push('📝 記載漏れの可能性: ' + esc(m.label || m)); });
+  (r.sanity || []).forEach(function (m) { lines.push('🔢 ' + esc(m.message || m)); });
+  (r.lowConfidence || []).forEach(function (m) {
+    lines.push('❓ 要確認（' + esc(m.label || '') + '）: ' + esc(m.text || '') + (m.note ? '（' + esc(m.note) + '）' : ''));
+  });
+  var warnEl = document.getElementById('missingWarning');
+  if (lines.length) { warnEl.innerHTML = lines.join('<br>'); warnEl.style.display = 'block'; }
+  else { warnEl.innerHTML = ''; warnEl.style.display = 'none'; }
+}
+
 // ─── Main recording flow ──────────────────────────────────────
-async function runProcessWithAI(audioSegments, extraWarnings) {
+// chunks: Recording.stop() の戻り値。appendKarteId があれば、そのカルテに録音を追記して作り直す。
+async function runProcessWithAI(chunks, extraWarnings, appendKarteId) {
   var apiKey  = Settings.get('api_key');
   var provider = Settings.get('llm_provider') || 'openai';
-  var mode    = document.getElementById('modeSelect').value;
-  var patientInfo = document.getElementById('patientInfoInput').value.trim();
-  console.log('[VSS] runProcessWithAI: segments=' + audioSegments.length + ', provider=' + provider + ', apiKey=' + (apiKey ? '設定済み' : '未設定'));
+  var base = appendKarteId ? Session.get(appendKarteId) : null;
+  var templateId = base ? base.mode : document.getElementById('modeSelect').value;
+  var patientInfo = base ? base.patientInfo : document.getElementById('patientInfoInput').value.trim();
+  var customDict = Settings.get('custom_dict');
+  console.log('[VSS] runProcessWithAI: chunks=' + chunks.length + ', provider=' + provider + ', append=' + !!base);
 
   if (!apiKey) { UI.setProcessing(null); UI.toast('設定からOpenAI APIキー（音声認識用）を入力してください', 'error'); return; }
   if (provider === 'claude' && !Settings.get('anthropic_key')) { UI.setProcessing(null); UI.toast('設定からAnthropic APIキーを入力してください', 'error'); return; }
 
   try {
-    var segCount = audioSegments.length;
-    UI.setProcessing('Whisperで文字起こし中... (0/' + segCount + ' セグメント)');
-    var rawText = await AI.transcribeParallel(audioSegments, apiKey, Settings.get('custom_dict'), function (done, total) {
-      UI.setProcessing('Whisperで文字起こし中... (' + done + '/' + total + ' セグメント)');
+    UI.setProcessing('文字起こし中... (0/' + chunks.length + ' 区間)');
+    var stt = await VSS.stt.transcribeAll(chunks, {
+      apiKey: apiKey,
+      model: Settings.get('stt_model') || 'gpt-transcribe',
+      customDict: customDict,
+      fetchFn: function (url, opt) { return fetchWithTimeout(url, opt, 120000); }
+    }, function (done, total) {
+      UI.setProcessing('文字起こし中... (' + done + '/' + total + ' 区間)');
     });
 
-    var hallucinationWarnings = (extraWarnings || []).slice();
-
-    // Whisperプロンプトエコー（用語辞書の羅列が文字起こしに混入する現象）を除去
-    var echo = AI.stripPromptEcho(rawText, Settings.get('custom_dict'));
-    if (echo.removedCount) {
-      console.warn('[VSS] Whisperプロンプトエコーを除去: ' + echo.removedCount + '箇所');
-      hallucinationWarnings.push('会話と無関係な用語の羅列（ワクチン名・薬剤名等）が' + echo.removedCount + '箇所混入していたため除去しました。無音区間でWhisperが用語辞書をそのまま出力する既知の現象です');
-      rawText = echo.text;
-    }
-
-    // ハルシネーション検出
-    hallucinationWarnings = hallucinationWarnings.concat(AI.detectHallucination(rawText));
-
-    // 繰り返しハルシネーション（「検査・検査・検査…」等）を圧縮
-    var collapsed = AI.collapseRepeats(rawText);
-    if (collapsed.length < rawText.length * 0.6) {
-      console.warn('[VSS] Whisperの繰り返しハルシネーションを圧縮: ' + rawText.length + ' → ' + collapsed.length + '文字');
-      hallucinationWarnings.push('音声認識結果の大部分が同一フレーズの繰り返しでした。繰り返し部分は除去済みです。除去された区間の会話はカルテに反映できていない可能性があるため、会話ログとカルテを見比べて確認してください');
-      // レベルメーターの実測値で原因を切り分ける（むやみにマイク故障を疑わせない）
-      if (State.levelMeterActive && State.maxAudioLevel >= SILENCE_PEAK_THRESHOLD * 5) {
-        hallucinationWarnings.push('録音自体には音が入っていました（マイクの故障ではありません）。診察中の無音・小声の時間帯に音声認識が繰り返しを出力する既知の現象です');
-      } else {
-        hallucinationWarnings.push('マイク入力が弱かった可能性があります。録音中に「音声レベルバー」が動いているか／Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれているか／AirPods・iPhone等に入力が切り替わっていないかを確認してください');
-      }
-    }
-    rawText = collapsed;
-    if (hallucinationWarnings.length) {
-      console.warn('[VSS] ハルシネーション検出:', hallucinationWarnings);
-    }
-
-    // 圧縮後にほぼ中身が残らない場合、音声が録れていない（無音）と判断して中断
-    if (rawText.replace(/[\s。、．・…]/g, '').length < 10) {
-      UI.setProcessing(null);
-      var silentMsg = '❌ 音声をほとんど聞き取れませんでした。マイクに音声が入っていない可能性があります。<br>'
-        + '・録音中に「音声レベルバー」が動いているか確認してください<br>'
-        + '・Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれ、入力レベルが動くか確認してください<br>'
-        + '・Chromeのマイク設定（chrome://settings/content/microphone）で使用デバイスを確認してください';
-      var silentEl = document.getElementById('missingWarning');
-      if (silentEl) { silentEl.innerHTML = silentMsg; silentEl.style.display = 'block'; }
-      UI.toast('音声を聞き取れませんでした。マイクを確認してください', 'error');
-      return;
-    }
-
-    UI.setProcessing('SOAPカルテを生成中...');
-    var result = await AI.generateSOAP(rawText, patientInfo, mode);
+    UI.setProcessing('カルテを作成中...');
+    var r = await VSS.pipeline.process({
+      chunks: chunks,
+      texts: stt.texts,
+      prevSegments: base && base.transcript ? base.transcript.segments : [],
+      prevCorrections: base && base.transcript ? base.transcript.corrections : [],
+      templateId: templateId,
+      patientInfo: patientInfo,
+      customDict: customDict,
+      warnings: (extraWarnings || []).concat(stt.warnings)
+    }, { callJson: callLLMJson });
 
     UI.setProcessing(null);
-
-    // Show result
-    document.getElementById('resSoap').value = result.soap_text;
-    document.getElementById('resFull').value = result.full_log;
-    document.getElementById('soapResult').style.display = 'block';
-
-    var species = SOAP.detectSpeciesFromText(patientInfo);
-    var warnings = SOAP.checkMissing(result.soap_text, mode, species ? { species: species } : null);
-    // ハルシネーション警告を追加
-    if (hallucinationWarnings.length) {
-      warnings = hallucinationWarnings.map(function (w) { return '⚠️ ' + w; }).concat(warnings);
-    }
-    var warnEl = document.getElementById('missingWarning');
-    if (warnings.length) { warnEl.innerHTML = warnings.join('<br>'); warnEl.style.display = 'block'; }
-    else { warnEl.style.display = 'none'; }
-
-    // メモリ内セッションに追加（保存はしない — Stockへの貼り付けが正）
-    var karte = Session.add({ soap: result.soap_text, fullText: result.full_log, mode: mode, patientInfo: patientInfo });
+    var audio = (base && base.audio ? base.audio : []).concat(chunks.map(function (c) { return { blob: c.blob }; }));
+    var data = {
+      soap: r.soap_text, fullText: r.full_log, mode: templateId, patientInfo: patientInfo,
+      transcript: r.transcript, extraction: r.extraction, audio: audio, generatedSoap: r.soap_text,
+      takes: (base ? (base.takes || 1) : 0) + 1
+    };
+    var karte = base ? Session.update(base.id, data) : Session.add(data);
     State.currentKarteId = karte.id;
+
+    document.getElementById('resSoap').value = r.soap_text;
+    document.getElementById('resFull').value = r.full_log;
+    document.getElementById('soapResult').style.display = 'block';
+    Transcript.render(karte);
+    renderWarnings(r, []);
 
     // 誤変換・ミスチェックを自動実行（バックグラウンド、コピー操作をブロックしない）
     AICheck.reset();
     AICheck.run();
-
   } catch (e) {
     UI.setProcessing(null);
     console.error('[VSS] runProcessWithAI エラー:', e);
+    var msg = e.message;
+    if (e.code === 'NO_SPEECH') {
+      msg = '音声をほとんど聞き取れませんでした。<br>'
+        + '・録音中に「音声レベルバー」が動いているか確認してください<br>'
+        + '・Macの「システム設定 → サウンド → 入力」で正しいマイクが選ばれ、入力レベルが動くか確認してください<br>'
+        + '・Chromeのマイク設定（chrome://settings/content/microphone）で使用デバイスを確認してください';
+    } else {
+      msg = SOAP._escapeHtml(msg);
+    }
     UI.toast('エラー: ' + e.message, 'error');
-    // エラーを目立たせる（toastは3秒で消えるため）
     var errEl = document.getElementById('missingWarning');
-    if (errEl) { errEl.innerHTML = '❌ ' + e.message; errEl.style.display = 'block'; }
+    if (errEl) { errEl.innerHTML = '❌ ' + msg; errEl.style.display = 'block'; }
   }
 }
 
@@ -1662,21 +1545,20 @@ function bindEvents_modals() {
 }
 
 function bindEvents_recording() {
-  document.getElementById('recStartBtn').addEventListener('click', async function () {
+  // 録音開始（appendKarteId があれば、そのカルテへの追記録音）
+  async function startRecording(appendKarteId) {
     if (!Settings.get('api_key')) { UI.toast('設定からOpenAI APIキー（音声認識用）を入力してください', 'error'); return; }
     if (Settings.get('llm_provider') === 'claude' && !Settings.get('anthropic_key')) { UI.toast('設定からAnthropic APIキーを入力してください', 'error'); return; }
-    // 一時停止中の再開
-    if (State.recState === 'paused' && State.mediaStream) {
-      Recording.resume();
-      State.recState = 'recording';
-      UI.setRecordingState('recording');
-      return;
-    }
+    if (State.recState !== 'idle') return;
     try {
       var stream = await Mic.getStream();
-      Recording.start(stream);
+      var base = appendKarteId ? Session.get(appendKarteId) : null;
+      State.appendTo = base ? base.id : null;
+      Recording.start(stream, base ? (base.takes || 1) + 1 : 1);
       State.recState = 'recording';
       UI.setRecordingState('recording');
+      var label = document.querySelector('#recordingStatus .rec-label');
+      if (label) label.textContent = base ? '追記録音中（表示中のカルテに追加）' : '録音中';
       // 権限許可後はデバイス名が取得できるようになるため一覧を更新
       Mic.populate();
     } catch (e) {
@@ -1691,6 +1573,27 @@ function bindEvents_recording() {
       var errEl = document.getElementById('missingWarning');
       if (errEl) { errEl.innerHTML = msg; errEl.style.display = 'block'; }
     }
+  }
+
+  document.getElementById('recStartBtn').addEventListener('click', function () {
+    // 一時停止中の再開
+    if (State.recState === 'paused' && State.mediaStream) {
+      Recording.resume();
+      State.recState = 'recording';
+      UI.setRecordingState('recording');
+      return;
+    }
+    startRecording(null);
+  });
+
+  // 追記録音: 表示中のカルテに録音を足して作り直す（説明の追加・言い忘れ用）
+  document.getElementById('appendRecBtn').addEventListener('click', function () {
+    var karte = Session.get(State.currentKarteId);
+    if (!karte) return;
+    if (!karte.transcript) { UI.toast('このカルテには追記できません（v4より前の形式です）', 'error'); return; }
+    var edited = document.getElementById('resSoap').value !== karte.generatedSoap;
+    if (edited && !confirm('カルテを手で直した内容は、追記録音のあと作り直すと消えます。\n直した内容が必要なら先にコピーしてください。\n追記録音を始めますか？')) return;
+    startRecording(karte.id);
   });
 
   document.getElementById('recPauseBtn').addEventListener('click', function () {
@@ -1710,16 +1613,18 @@ function bindEvents_recording() {
     State.recState = 'idle';
     UI.setRecordingState('idle');
     UI.setProcessing('録音データを処理中...');
-    var segments = await Recording.stop();
-    var totalSize = segments.reduce(function (sum, s) { return sum + s.size; }, 0);
-    console.log('[VSS] 録音停止: totalSize=' + totalSize + ', segments=' + segments.length + ', maxAudioLevel=' + State.maxAudioLevel.toFixed(3));
+    var appendTo = State.appendTo;
+    State.appendTo = null;
+    var chunks = await Recording.stop();
+    var totalSize = chunks.reduce(function (sum, c) { return sum + c.blob.size; }, 0);
+    console.log('[VSS] 録音停止: totalSize=' + totalSize + ', chunks=' + chunks.length + ', maxAudioLevel=' + State.maxAudioLevel.toFixed(3));
     if (totalSize < 100) {
       UI.setProcessing(null);
       UI.toast('録音データがありません。もう一度お試しください。', 'error');
       return;
     }
-    // 録音全体を通してマイクがほぼ無音だった場合、Whisperに送らず中断する
-    // （無音音声はWhisperが「検査・検査…」のようなハルシネーションを起こすため）
+    // 録音全体を通してマイクがほぼ無音だった場合、文字起こしに送らず中断する
+    // （無音の音声は音声認識が「検査・検査…」のような存在しない文を出す原因になる）
     if (State.levelMeterActive && State.maxAudioLevel < SILENCE_PEAK_THRESHOLD) {
       UI.setProcessing(null);
       var msg = '❌ 録音中にマイクから音声が検出されませんでした。カルテ作成を中断しました。<br>'
@@ -1731,24 +1636,14 @@ function bindEvents_recording() {
       UI.toast('マイクから音声が検出されませんでした', 'error');
       return;
     }
-    // セグメント単位の無音チェック: ほぼ無音のセグメントはWhisperに送らない。
-    // 無音・小音量の音声チャンクはWhisperが同一フレーズの繰り返し等の
-    // ハルシネーションを起こすため、音が入っていたセグメントだけを送る。
+    // 区間ごとの無音チェック: ほぼ無音の区間は文字起こしに送らない
     var extraWarnings = [];
-    if (State.levelMeterActive && State.segmentPeaks.length === segments.length) {
-      var kept = [];
-      var skippedSilent = 0;
-      segments.forEach(function (seg, i) {
-        if (State.segmentPeaks[i] < SILENCE_PEAK_THRESHOLD) skippedSilent++;
-        else kept.push(seg);
-      });
-      if (skippedSilent && kept.length) {
-        console.log('[VSS] 無音セグメントを除外: ' + skippedSilent + '/' + segments.length);
-        segments = kept;
-        extraWarnings.push('録音の一部（' + skippedSilent + '区間）がほぼ無音だったため、文字起こしから除外しました');
-      }
+    var kept = chunks.filter(function (c) { return c.peak >= SILENCE_PEAK_THRESHOLD && c.blob.size > 0; });
+    if (kept.length && kept.length < chunks.length) {
+      console.log('[VSS] 無音区間を除外: ' + (chunks.length - kept.length) + '/' + chunks.length);
+      chunks = kept;
     }
-    await runProcessWithAI(segments, extraWarnings);
+    await runProcessWithAI(chunks, extraWarnings, appendTo);
   });
 }
 
@@ -1789,6 +1684,13 @@ function bindEvents_results() {
     FamilySummary.open(soap);
   });
 
+  // 会話ログ: 時刻ボタンでその区間の音声を再生
+  document.getElementById('transcriptList').addEventListener('click', function (e) {
+    var b = e.target.closest('.tr-time');
+    if (!b) return;
+    Transcript.play(Session.get(State.currentKarteId), Number(b.dataset.idx));
+  });
+
   // AIチェック: 再チェック（カルテを手修正した後にも使える）
   document.getElementById('rerunCheckBtn').addEventListener('click', function () {
     AICheck.run();
@@ -1810,6 +1712,7 @@ function bindEvents_results() {
     }
     document.getElementById('resSoap').value = '';
     document.getElementById('resFull').value = '';
+    Transcript.render(null);
     var warnEl = document.getElementById('missingWarning');
     if (warnEl) { warnEl.innerHTML = ''; warnEl.style.display = 'none'; }
     AICheck.reset();
@@ -1975,7 +1878,7 @@ document.addEventListener('DOMContentLoaded', function () {
     bindEventsSafe();
     Mic.bind();
     document.getElementById('soapResult').style.display = 'none';
-    console.log('[VSS] 起動完了（v3: データ非保存モード）');
+    console.log('[VSS] 起動完了（v4: データ非保存モード）');
   } catch (e) {
     console.error('[VSS] 起動エラー:', e);
   }
