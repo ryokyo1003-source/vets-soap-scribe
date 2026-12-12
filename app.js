@@ -532,6 +532,7 @@ var Recording = {
   _audioCtx: null,
   _analyser: null,
   _silentMs: 0,
+  _workletActive: false,
   _runStartedAt: 0,     // 現在の録音（再開以降）が始まった時刻 performance.now()
   _clockBaseMs: 0,      // 一時停止までに録音した長さ
 
@@ -586,24 +587,48 @@ var Recording = {
     }
     State.levelMeterActive = true;
     this._silentMs = 0;
+    this._workletActive = false;
+    // 画面側の簡易計測（AudioWorklet が使えるまで、または使えない環境での予備）
     var data = new Uint8Array(this._analyser.fftSize);
     this._levelTimer = setInterval(function () {
-      if (!self._analyser) return;
+      if (!self._analyser || self._workletActive) return;
       self._analyser.getByteTimeDomainData(data);
       var peak = 0;
       for (var i = 0; i < data.length; i++) {
         var v = Math.abs(data[i] - 128) / 128;
         if (v > peak) peak = v;
       }
-      if (peak > State.maxAudioLevel) State.maxAudioLevel = peak;
-      if (peak > State.currentChunkPeak) State.currentChunkPeak = peak;
-      var bar = document.getElementById('recLevelBar');
-      if (bar) bar.style.width = Math.min(100, Math.round(peak * 140)) + '%';
-      self._silentMs = (peak < SILENCE_PEAK_THRESHOLD) ? self._silentMs + 100 : 0;
-      var warn = document.getElementById('recSilenceWarn');
-      if (warn) warn.classList.toggle('active', self._silentMs >= SILENCE_WARN_MS);
-      self._maybeSplit(self._silentMs >= CHUNK_SPLIT_SILENCE_MS);
+      self._onLevel(peak, 100);
     }, 100);
+    // 本番の計測: 音声処理スレッドで全サンプルを見る（ウィンドウが裏に回っても間引かれない）
+    var ctx = this._audioCtx;
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      ctx.audioWorklet.addModule('src/level-worklet.js').then(function () {
+        if (self._audioCtx !== ctx) return; // 待っている間に停止・再開された
+        var node = new AudioWorkletNode(ctx, 'vss-level', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+        node.port.onmessage = function (ev) {
+          if (self._audioCtx !== ctx) return;
+          self._onLevel(ev.data.peak, ev.data.ms);
+        };
+        src.connect(node);
+        node.connect(ctx.destination); // 出力は無音。つながっていないと処理されないため
+        self._workletActive = true;
+      }).catch(function (e) {
+        console.warn('[VSS] AudioWorklet 初期化失敗（画面側の計測で続行）:', e);
+      });
+    }
+  },
+
+  // レベル計測1回分（peak: その間の最大振幅 0〜1、ms: その長さ）
+  _onLevel: function (peak, ms) {
+    if (peak > State.maxAudioLevel) State.maxAudioLevel = peak;
+    if (peak > State.currentChunkPeak) State.currentChunkPeak = peak;
+    var bar = document.getElementById('recLevelBar');
+    if (bar) bar.style.width = Math.min(100, Math.round(peak * 140)) + '%';
+    this._silentMs = (peak < SILENCE_PEAK_THRESHOLD) ? this._silentMs + ms : 0;
+    var warn = document.getElementById('recSilenceWarn');
+    if (warn) warn.classList.toggle('active', this._silentMs >= SILENCE_WARN_MS);
+    this._maybeSplit(this._silentMs >= CHUNK_SPLIT_SILENCE_MS);
   },
 
   // 区間の長さと無音の状態を見て、区切るかどうか決める
@@ -632,6 +657,7 @@ var Recording = {
     if (this._audioCtx) { try { this._audioCtx.close(); } catch (e) {} }
     this._audioCtx = null;
     this._analyser = null;
+    this._workletActive = false;
     this._silentMs = 0;
     var bar = document.getElementById('recLevelBar');
     if (bar) bar.style.width = '0%';
@@ -846,6 +872,61 @@ async function callLLMJson(systemPrompt, userContent, schema) {
   try { return JSON.parse(stripFence(text)); }
   catch (e) { throw new Error('AIの応答をJSONとして読めませんでした: ' + e.message); }
 }
+
+// ─── 接続テスト ──────────────────────────────────────────────
+// 実際の診察と同じ送り方（音声認識のモデル・用語リスト、カルテ作成のモデル・JSON形式）で
+// ごく短いデータを送り、キーとモデルが受け付けられるかを確かめる。
+var ConnTest = {
+  // 1秒・16kHz・小さな音のWAV（無音だと送る意味が薄いので弱い音を入れる）
+  testWav: function () {
+    var rate = 16000, n = rate, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    function str(o, t) { for (var i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); }
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (var i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(Math.sin(2 * Math.PI * 440 * i / rate) * 1500), true);
+    return new Blob([buf], { type: 'audio/wav' });
+  },
+
+  run: async function (el) {
+    var lines = [];
+    function show() { if (el) el.textContent = lines.join('\n'); }
+    lines.push('確認中…'); show();
+    lines = [];
+
+    // 1) 音声認識
+    var sttModel = Settings.get('stt_model') || 'gpt-transcribe';
+    if (!Settings.get('api_key')) {
+      lines.push('❌ 音声認識: OpenAI APIキーが入っていません');
+    } else {
+      try {
+        var r = await VSS.stt.transcribeAll([{ blob: ConnTest.testWav(), start: 0, end: 1 }], {
+          apiKey: Settings.get('api_key'), model: sttModel,
+          customDict: Settings.get('custom_dict'), fetchFn: fetchWithTimeout, concurrency: 1
+        });
+        lines.push('✅ 音声認識: ' + r.model + (r.keywords ? '（用語リストあり）' : '（用語リストなし）') + ' で受け付けられました');
+        r.warnings.forEach(function (w) { lines.push('⚠️ ' + w); });
+      } catch (e) {
+        lines.push('❌ 音声認識: ' + e.message);
+      }
+    }
+    show();
+
+    // 2) カルテ作成
+    var provider = Settings.get('llm_provider') || 'openai';
+    var label = provider === 'claude' ? (CLAUDE_MODELS[claudeModel()] || claudeModel()) : 'GPT-4.1-mini';
+    try {
+      var out = await callLLMJson('接続テストです。指示どおりのJSONだけを返してください。', '"ok" に「OK」と入れて返してください。', {
+        type: 'object', additionalProperties: false, required: ['ok'], properties: { ok: { type: 'string' } }
+      });
+      lines.push((out && typeof out.ok === 'string' ? '✅' : '⚠️') + ' カルテ作成: ' + label + ' で受け付けられました');
+    } catch (e) {
+      lines.push('❌ カルテ作成（' + label + '）: ' + e.message);
+    }
+    show();
+  }
+};
 
 // ─── AI ──────────────────────────────────────────────────────
 // v4 では文字起こし・カルテ抽出は src/stt.js, src/pipeline.js が担当。
@@ -1484,6 +1565,12 @@ function bindEvents_settings() {
     Settings.save();
     UI.hideModal();
     UI.toast('設定を保存しました', 'success');
+  });
+  document.getElementById('connTestBtn').addEventListener('click', function () {
+    var btn = this;
+    Settings.save();
+    btn.disabled = true;
+    ConnTest.run(document.getElementById('connTestResult')).then(function () { btn.disabled = false; });
   });
   document.getElementById('sLlmProvider').addEventListener('change', function () {
     document.getElementById('anthropicKeyGroup').style.display = this.value === 'claude' ? 'block' : 'none';

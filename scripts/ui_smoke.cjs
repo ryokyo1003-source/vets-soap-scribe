@@ -77,7 +77,15 @@ function setup(window) {
   }
   window.MediaRecorder = FakeRecorder;
   window.AudioContext = class {
-    createMediaStreamSource() { return { connect() {} }; }
+    constructor() {
+      if (window.__useWorklet) {
+        const ctx = this;
+        this.destination = {};
+        this.audioWorklet = { addModule: async (u) => { window.__workletModule = u; } };
+        window.__lastCtx = ctx;
+      }
+    }
+    createMediaStreamSource() { return { connect(n) { if (n && n.port) window.__workletNode = n; } }; }
     createAnalyser() {
       return {
         fftSize: 1024,
@@ -90,6 +98,7 @@ function setup(window) {
     }
     close() {}
   };
+  window.AudioWorkletNode = class { constructor(ctx, name) { this.name = name; this.port = { onmessage: null }; } connect() {} };
   window.URL.createObjectURL = () => 'blob:fake';
   window.URL.revokeObjectURL = () => {};
   window.HTMLMediaElement.prototype.play = function () { window.__played = (window.__played || 0) + 1; return Promise.resolve(); };
@@ -116,6 +125,9 @@ function setup(window) {
     }
     if (url.includes('api.anthropic.com')) {
       calls.anthropic.push({ headers: opts.headers, body });
+      if (body.output_config && body.output_config.format.schema.properties.ok) {
+        return json({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{"ok":"OK"}' }] });
+      }
       if (body.output_config) {
         return json({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(mockExtraction(body.messages[0].content, window.__append)) }] });
       }
@@ -214,6 +226,38 @@ function setup(window) {
     a && a.body.output_config.format.type === 'json_schema' && a.body.output_config.effort === 'medium' && a.body.temperature === undefined);
   check('Claude: 断られたときの代替モデル指定あり', a && a.body.fallbacks === 'default' && a.headers['anthropic-beta'] === 'server-side-fallback-2026-07-01');
   check('Claude: 2件目のカルテができた', w.Session.kartes.length === 2);
+
+  // 接続テスト（設定画面のボタン）
+  $('settingsBtn').click();
+  const nStt = calls.stt.length;
+  $('connTestBtn').click();
+  for (let i = 0; i < 50 && !/カルテ作成/.test($('connTestResult').textContent); i++) await sleep(100);
+  const ct = $('connTestResult').textContent;
+  check('接続テスト: 音声認識を確認', /✅ 音声認識: gpt-transcribe（用語リストあり）/.test(ct), ct);
+  check('接続テスト: 診察と同じ用語リストで送る', calls.stt.length === nStt + 1 && calls.stt[nStt].keywords.length > 0);
+  check('接続テスト: カルテ作成（Claude）を確認', /✅ カルテ作成: Claude Opus 5.5/.test(ct), ct);
+  $('saveSettingsBtn').click();
+
+  // AudioWorklet でのレベル計測（ウィンドウが裏でも間引かれない経路）
+  w.__useWorklet = true;
+  $('closeResultBtn').click();
+  $('recStartBtn').click();
+  await sleep(50);
+  check('AudioWorklet を読み込む', w.__workletModule === 'src/level-worklet.js');
+  const node = w.__workletNode;
+  check('マイク入力を AudioWorklet につなぐ', !!(node && node.port));
+  const before = w.State.audioSegments.length;
+  if (node && node.port.onmessage) {
+    // 話す 2秒 → 無音 1秒（計測メッセージだけを送る。画面側のタイマーは止まっている扱い）
+    for (let i = 0; i < 20; i++) node.port.onmessage({ data: { peak: 0.3, ms: 100 } });
+    await sleep(w.eval('CHUNK_MIN_MS') + 50);
+    for (let i = 0; i < 10; i++) node.port.onmessage({ data: { peak: 0.001, ms: 100 } });
+    await sleep(100);
+  }
+  check('AudioWorklet の計測だけで無音の区切りができる', w.State.audioSegments.length > before);
+  check('区間のピークは AudioWorklet の値', w.State.audioSegments.length > before && w.State.audioSegments[before].peak >= 0.3);
+  $('recStopBtn').click();
+  await sleep(500);
 
   console.log('\n' + pass + ' 件成功 / ' + fail + ' 件失敗');
   dom.window.close();

@@ -539,7 +539,8 @@
     .ai-issue .issue-loc { font-weight: bold; margin-right: 4px; }
     .ai-issue .issue-fix { display: block; color: var(--green-dark); margin-top: 3px; }
     .ai-issue .issue-quote { background: rgba(0,0,0,0.05); border-radius: 3px; padding: 0 4px; }
-  </style>
+  .conn-test-result { margin-top:8px; font-size:13px; line-height:1.7; white-space:pre-wrap; }
+</style>
 </head>
 <body>
 
@@ -725,6 +726,12 @@
       <label>カスタム用語辞書（1行1語）</label>
       <textarea id="sCustomDict" placeholder="アポキル&#13;&#10;リブレラ&#13;&#10;ソレンシア&#13;&#10;ハロペ→ハロペリドール"></textarea>
       <div class="form-hint">院内独自の薬品名・フード名・略語を1行1語で入力すると認識精度が上がります。「誤→正」の形で書くと、その誤変換を自動で直します（例: 僧帽便→僧帽弁）。# で始まる行はメモとして無視します</div>
+    </div>
+    <div class="form-group">
+      <label>接続テスト</label>
+      <button class="btn-modal" id="connTestBtn" type="button">🔌 APIキーとモデルを確認する</button>
+      <div class="form-hint">保存してから、短い試験音声と短い文章を送って、実際の診察と同じ設定で受け付けられるか確かめます（費用は1円未満の見込み）。</div>
+      <div id="connTestResult" class="conn-test-result"></div>
     </div>
     <div class="modal-footer">
       <button class="btn-modal cancel" data-close="settings">閉じる</button>

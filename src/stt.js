@@ -10,7 +10,8 @@
   var ENDPOINT = 'https://api.openai.com/v1/audio/transcriptions';
   var PROMPT = '動物病院の診察室での、獣医師とご家族の会話です。';
 
-  function buildForm(blob, model, customDict) {
+  // useKeywords=false のときは用語リストを付けない（用語リストが原因で断られた場合の再送用）
+  function buildForm(blob, model, customDict, useKeywords) {
     var fd = new FormData();
     fd.append('file', blob, 'audio.webm');
     fd.append('model', model);
@@ -22,7 +23,7 @@
     } else {
       fd.append('languages[]', 'ja');
       fd.append('prompt', PROMPT);
-      terms.sttKeywords(customDict, 100).forEach(function (k) { fd.append('keywords[]', k); });
+      if (useKeywords !== false) terms.sttKeywords(customDict, 100).forEach(function (k) { fd.append('keywords[]', k); });
     }
     return fd;
   }
@@ -32,7 +33,7 @@
     var res = await opts.fetchFn(ENDPOINT, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + opts.apiKey },
-      body: buildForm(blob, opts.model, opts.customDict)
+      body: buildForm(blob, opts.model, opts.customDict, opts.useKeywords)
     }, 120000);
     var data = await res.json().catch(function () { return {}; });
     if (!res.ok || data.error) {
@@ -43,33 +44,55 @@
     return typeof data.text === 'string' ? data.text : '';
   }
 
-  // モデル名やパラメータが受け付けられない（未提供・名称変更など）ときだけ whisper-1 に切り替える
+  // モデル名やパラメータが受け付けられない（未提供・名称変更など）ときの判定
   function isModelProblem(err) {
-    return (err.status === 400 || err.status === 404) && /model|keywords|languages|parameter|unsupported|not found|does not exist/i.test(err.message);
+    return (err.status === 400 || err.status === 404) && /model|keywords?|languages|prompt|parameter|unsupported|not found|does not exist/i.test(err.message);
+  }
+  function isKeywordProblem(err) {
+    return err.status === 400 && /keyword|prompt|too (many|long)|length|limit/i.test(err.message);
   }
 
   // chunks: [{blob, start, end}] → texts（同じ順）。並列数を制限して送る。
+  // 断られたときの順番: ① 用語リスト付き → ② 用語リストなし（同じモデル）→ ③ whisper-1
   async function transcribeAll(chunks, opts, onProgress) {
     var model = opts.model || 'gpt-transcribe';
+    var useKeywords = true;
     var warnings = [];
     var results = new Array(chunks.length);
     var next = 0, done = 0;
     var limit = Math.max(1, opts.concurrency || 4);
 
-    async function worker() {
-      while (next < chunks.length) {
-        var i = next++;
+    function one(blob) {
+      return transcribeOne(blob, { apiKey: opts.apiKey, model: model, customDict: opts.customDict, fetchFn: opts.fetchFn, useKeywords: useKeywords });
+    }
+
+    async function withFallback(blob) {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var usedModel = model, usedKeywords = useKeywords;
         try {
-          results[i] = await transcribeOne(chunks[i].blob, { apiKey: opts.apiKey, model: model, customDict: opts.customDict, fetchFn: opts.fetchFn });
+          return await one(blob);
         } catch (e) {
-          if (model !== 'whisper-1' && isModelProblem(e)) {
+          if (!isModelProblem(e)) throw e;
+          // 並列で送っている別の区間がすでに切り替えていれば、そのまま新しい設定で送り直す
+          if (usedModel !== model || usedKeywords !== useKeywords) continue;
+          if (model !== 'whisper-1' && useKeywords && isKeywordProblem(e)) {
+            useKeywords = false;
+            warnings.push('用語リストが受け付けられなかったため、用語リストなしで文字起こししました（' + e.message + '）');
+          } else if (model !== 'whisper-1') {
             warnings.push(model + ' が使えなかったため whisper-1 で文字起こししました（' + e.message + '）');
             model = 'whisper-1';
-            results[i] = await transcribeOne(chunks[i].blob, { apiKey: opts.apiKey, model: model, customDict: opts.customDict, fetchFn: opts.fetchFn });
           } else {
             throw e;
           }
         }
+      }
+      return one(blob);
+    }
+
+    async function worker() {
+      while (next < chunks.length) {
+        var i = next++;
+        results[i] = await withFallback(chunks[i].blob);
         done++;
         if (onProgress) onProgress(done, chunks.length);
       }
@@ -77,9 +100,9 @@
     var workers = [];
     for (var w = 0; w < Math.min(limit, chunks.length); w++) workers.push(worker());
     await Promise.all(workers);
-    return { texts: results, warnings: warnings, model: model };
+    return { texts: results, warnings: warnings, model: model, keywords: useKeywords };
   }
 
-  VSS.stt = { buildForm: buildForm, transcribeOne: transcribeOne, transcribeAll: transcribeAll, isModelProblem: isModelProblem };
+  VSS.stt = { buildForm: buildForm, transcribeOne: transcribeOne, transcribeAll: transcribeAll, isModelProblem: isModelProblem, isKeywordProblem: isKeywordProblem };
   if (typeof module !== 'undefined' && module.exports) module.exports = VSS.stt;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
